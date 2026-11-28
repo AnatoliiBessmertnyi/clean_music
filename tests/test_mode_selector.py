@@ -1,5 +1,6 @@
 """Проверки терминального выбора и построчного протокола CLI."""
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -13,8 +14,9 @@ from user_settings import save_mode, settings_path
 
 @pytest.mark.parametrize('preferred', [None, 'safe', 'deep', 'broken'])
 @pytest.mark.parametrize('dry_run', [True, False])
+@pytest.mark.parametrize('answer', ['', 'once', '1'])
 def test_default_preserves_settings(
-    preferred: str | None, dry_run: bool, monkeypatch: pytest.MonkeyPatch
+    answer: str, preferred: str | None, dry_run: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = settings_path()
     if preferred in ('safe', 'deep'):
@@ -22,13 +24,15 @@ def test_default_preserves_settings(
     elif preferred:
         path.parent.mkdir(parents=True)
         path.write_bytes(b'broken')
-    before = path.read_bytes() if path.exists() else None
-    answers = iter(['', 'run'] if preferred == 'deep' else [''])
+    before = hashlib.sha256(path.read_bytes()).digest() if path.exists() else None
+    answers = iter([answer])
     monkeypatch.setattr('builtins.input', lambda _: next(answers))
     choice = ui.choose_mode(ui.ConsoleInteractor(), dry_run=dry_run)
-    assert choice and choice.mode == ('deep' if preferred == 'deep' else 'safe')
+    assert choice and choice.mode == 'safe'
     assert not choice.remember
-    assert (path.read_bytes() if path.exists() else None) == before
+    assert (
+        hashlib.sha256(path.read_bytes()).digest() if path.exists() else None
+    ) == before
 
 
 @pytest.mark.parametrize(
@@ -57,7 +61,7 @@ def test_piped_cli_records_decision(tmp_path: Path, answers: str, action: str) -
     for text in (result.stdout, log.read_text(encoding='utf8')):
         assert '[1] Safe один раз' in text
         assert f'Выбор режима: {action}. Запуск: отмена.' in text
-        assert '2/2 Укажите папку' not in text
+        assert '2/5 Укажите папку' not in text
     assert not settings_path().exists()
 
 
@@ -77,3 +81,30 @@ def test_pipe_preserves_next_answer(tmp_path: Path) -> None:
     assert 'Найдено 0 аудиофайлов' in result.stdout
     assert result.stdout.rstrip().endswith('NEXT ANSWER')
     assert not settings_path().exists()
+
+
+def test_default_dialog_and_report(tmp_path: Path) -> None:
+    save_mode(settings_path(), 'deep')
+    result = subprocess.run(
+        [
+            sys.executable,
+            '-c',
+            'import main,sys; main.__file__=sys.argv[1]; main.main()',
+            str(tmp_path / 'main.py'),
+        ],
+        input='\n',
+        capture_output=True,
+        encoding='utf8',
+        check=True,
+        timeout=10,
+        env={**os.environ, 'PYTHONIOENCODING': 'utf8'},
+    )
+    [log] = (tmp_path / 'logs').glob('*.log')
+    report = log.read_text(encoding='utf8')
+    assert "ОТВЕТ: ''" in report
+    for text in (report, result.stdout):
+        assert 'Сохранённое предпочтение: deep' in text
+        assert 'Выбран вариант 1 по умолчанию' in text
+        assert 'Выбран безопасный режим на один запуск' in text
+        assert '2/5 Укажите папку' in text
+        assert 'Точные дубли будут удалены безвозвратно' not in text

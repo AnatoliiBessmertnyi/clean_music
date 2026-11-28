@@ -43,10 +43,10 @@ def prompt_command(interactor: UserInteractor, message: str, default: str = '') 
 
 
 _MENU = (
-    ('once', 'Safe один раз — запустить safe и оставить прежнюю настройку'),
-    ('safe', 'Запустить safe и запомнить safe для следующих запусков'),
-    ('confirm', 'Запустить deep и запомнить deep (потребуется run)'),
-    ('remember_deep', 'Только запомнить deep и выйти без обработки папки'),
+    ('once', 'Safe один раз — по умолчанию'),
+    ('safe', 'Сохранить safe и запустить'),
+    ('confirm', 'Запустить deep…'),
+    ('remember_deep', 'Сохранить deep и выйти'),
     ('cancel', 'Отмена'),
 )
 
@@ -67,33 +67,26 @@ def _warn_deep(ui: UserInteractor, dry_run: bool) -> None:
         )
 
 
-def _line_action(ui: UserInteractor, preferred: Mode | None, dry_run: bool) -> str:
+def _line_action(ui: UserInteractor, dry_run: bool) -> str:
     ui.display(
         'Safe обрабатывает файлы без удаления дублей. '
         'Deep дополнительно может удалить точные дубли.'
     )
     if dry_run:
         ui.display('Сейчас включён прогноз: файлы и настройка режима не изменятся.')
-    default_number = {'safe': '2', 'deep': '3'}.get(preferred or '', '1')
     for number, (_, label) in enumerate(_MENU, 1):
-        marker = ' (по умолчанию)' if str(number) == default_number else ''
-        ui.display(f'[{number}] {label}{marker}')
+        ui.display(f'[{number}] {label}')
     aliases = {str(i): action for i, (action, _) in enumerate(_MENU, 1)}
     aliases.update(
         {
-            '': aliases[default_number],
             'once': 'once',
             'safe': 'safe',
             'cancel': 'cancel',
             'deep': 'confirm',
         }
     )
-    if preferred == 'deep':
-        ui.display('Предупреждение для запуска deep командой run:')
-        _warn_deep(ui, dry_run)
-        aliases.update({'deep': 'remember_deep', 'run': 'run'})
     while True:
-        answer = prompt_command(ui, f'Ваш выбор (Enter = {default_number}): ')
+        answer = prompt_command(ui, 'Ваш выбор (Enter = 1): ', default='1')
         if answer in aliases:
             return aliases[answer]
         ui.display_error('Неизвестная команда. Выберите вариант из меню.')
@@ -120,7 +113,7 @@ class ModeChoice:
 def choose_mode(interactor: UserInteractor, *, dry_run: bool) -> ModeChoice | None:
     path = None
     preferred = None
-    interactor.display('1/2 Выберите режим')
+    interactor.display('1/5 Выберите режим')
     try:
         path = settings_path()
         preferred = load_mode(path)
@@ -132,19 +125,19 @@ def choose_mode(interactor: UserInteractor, *, dry_run: bool) -> ModeChoice | No
         )
 
     try:
-        action = _line_action(interactor, preferred, dry_run)
+        action = _line_action(interactor, dry_run)
         if action == 'confirm':
             _warn_deep(interactor, dry_run)
             while True:
                 answer = prompt_command(
-                    interactor, '1/2 run — запустить deep, Enter/cancel — выйти: '
+                    interactor, '1/5 run — запустить deep, Enter/cancel — выйти: '
                 )
                 if answer in ('', 'cancel', 'once', 'safe', 'deep', 'run'):
                     action = {'': 'cancel', 'deep': 'remember_deep'}.get(answer, answer)
                     break
                 interactor.display_error('Для запуска deep требуется команда run.')
     except (EOFError, KeyboardInterrupt) as exc:
-        interactor.display(f'1/2 {type(exc).__name__}: выбор прерван.')
+        interactor.display(f'1/5 {type(exc).__name__}: выбор прерван.')
         action = 'cancel'
 
     mode: Mode | None = None
@@ -155,10 +148,10 @@ def choose_mode(interactor: UserInteractor, *, dry_run: bool) -> ModeChoice | No
 
     if action == 'once':
         interactor.display(
-            '1/2 Выбран безопасный режим на один запуск. Сохранённое предпочтение остаётся прежним.'
+            '1/5 Выбран безопасный режим на один запуск. Сохранённое предпочтение остаётся прежним.'
         )
     else:
-        interactor.display(f'1/2 Выбор режима: {action}. Запуск: {mode or "отмена"}.')
+        interactor.display(f'1/5 Выбор режима: {action}. Запуск: {mode or "отмена"}.')
     if action == 'remember_deep':
         ModeChoice('deep', not dry_run and preferred != 'deep', path).save_preference(
             interactor

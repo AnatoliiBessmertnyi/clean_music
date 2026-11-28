@@ -138,7 +138,7 @@ def test_cli_collection_matrix(
         cancelled, _ = run_cli(tmp_path, monkeypatch, ['cancel'])
         assert cancelled.call_count == 1
         cancellation = capsys.readouterr().out
-        assert 'Точные дубли будут удалены безвозвратно' in cancellation
+        assert 'Точные дубли будут удалены безвозвратно' not in cancellation
         assert 'Выбран глубокий режим' not in cancellation
         assert snapshot(root) == after
         run_cli(tmp_path, monkeypatch, ['once', str(root), 'y', 'y', 'n'])

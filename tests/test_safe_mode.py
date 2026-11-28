@@ -43,12 +43,13 @@ def test_mode_lifecycle(
     monkeypatch.setattr(cli, 'get_valid_path', enter_collection)
     for answers, starts, preferred in [
         ([''], True, None),
-        (['safe'], True, 'safe'),
+        (['2'], True, 'safe'),
         ([''], True, 'safe'),
         (['deep', 'deep'], False, 'deep'),
-        (['run'], True, 'deep'),
-        (['', ''], False, 'deep'),
-        (['', 'run'], True, 'deep'),
+        (['run', 'cancel'], False, 'deep'),
+        ([''], True, 'deep'),
+        (['3', 'run'], True, 'deep'),
+        (['4'], False, 'deep'),
         (['once'], True, 'deep'),
         (['safe'], True, 'safe'),
     ]:
@@ -58,8 +59,9 @@ def test_mode_lifecycle(
         assert enter_collection.call_count == int(starts)
         assert load_mode(path) == preferred
         output = capsys.readouterr().out
-        if answers in (['deep', 'deep'], ['run'], ['once']):
-            assert 'Точные дубли будут удалены безвозвратно' in output
+        assert output.count('Точные дубли будут удалены безвозвратно') == int(
+            answers[0] in ('3', 'deep')
+        )
         if answers == ['once']:
             assert 'Сохранённое предпочтение остаётся прежним' in output
 
@@ -81,7 +83,7 @@ def test_deep_exit_never_reaches_recovery(
     assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize('answer', ['cancel', EOFError(), KeyboardInterrupt()])
+@pytest.mark.parametrize('answer', ['', 'cancel', EOFError(), KeyboardInterrupt()])
 def test_cancel_deep_selection_preserves_safe(
     answer: str | BaseException, cli_prompts: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -262,7 +264,13 @@ def test_tag_model_matches_successful_cli_run(
 
     def run(root: Path, *, dry_run: bool) -> list[dict[str, str | bool]]:
         cli_prompts.reset_mock()
-        cli_prompts.side_effect = ['run' if deep else 'safe', str(root), 'y', 'y', 'y']
+        cli_prompts.side_effect = [
+            *(['deep', 'run'] if deep else ['safe']),
+            str(root),
+            'y',
+            'y',
+            'y',
+        ]
         args = ['main.py', '--dry-run'] if dry_run else ['main.py']
         monkeypatch.setattr(sys, 'argv', args)
         existing = set(logs.glob('run-*.log'))

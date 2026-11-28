@@ -319,7 +319,7 @@ def test_cli_eof_before_path_is_logged(
     cli.main()
     log = next((tmp_path / 'logs').glob('*.log'))
     text = log.read_text(encoding='utf-8')
-    assert 'ВОПРОС: 2/2 Укажите папку:' in text
+    assert 'ВОПРОС: 2/5 Укажите папку:' in text
     assert 'Папка не выбрана' in text
 
 
