@@ -349,12 +349,16 @@ def test_safe_sanitizes_name_and_keeps_version(
     root = tmp_path / 'music'
     root.mkdir()
     source = root / 'Old - Title (Album Version) [Archive Take Z] (vksaver).mp3'
-    synthetic_audio(source, artist='Art/ist', title='Title (Album Version)')
+    artist = 'Armin van Buuren/Ana Criado'
+    synthetic_audio(source, artist=artist, title='Title (Album Version)')
     original = source.read_bytes()
-    target = root / 'Artist - Title (Album Version) [Archive Take Z].mp3'
+    target = (
+        root
+        / 'Armin van Buuren, Ana Criado - Title (Album Version) [Archive Take Z].mp3'
+    )
     if occupied:
         synthetic_audio(
-            target, artist='Art/ist', title='Title (Album Version)', frequency=660
+            target, artist=artist, title='Title (Album Version)', frequency=660
         )
     before = snapshot(root)
     for dry_run in (True, False):
@@ -365,6 +369,9 @@ def test_safe_sanitizes_name_and_keeps_version(
         assert len(renames) == 2
         assert Path(renames[0]['target']).name == source.name.replace(' (vksaver)', '')
         assert Path(renames[1]['target']) == target
+        assert target.name in '\n'.join(
+            line for line in report.splitlines() if not line.startswith('{')
+        )
         assert renames[1]['result'] == (
             'конфликт' if occupied else 'ПРЕДЛОЖЕНИЕ' if dry_run else 'успех'
         )
@@ -375,7 +382,7 @@ def test_safe_sanitizes_name_and_keeps_version(
     )
     assert current.read_bytes() == original
     assert TagRepository().read_tags_uncached(current).tags == AudioTags(
-        'Art/ist', 'Title (Album Version)'
+        artist, 'Title (Album Version)'
     )
     if occupied:
         assert target.read_bytes() == before[target.name]
@@ -385,6 +392,33 @@ def test_safe_sanitizes_name_and_keeps_version(
             op.get('kind') in ('tags', 'rename') for op in report_operations(repeated)
         )
         assert target.read_bytes() == original
+
+
+@windows
+def test_deep_projects_artist_list_before_copy_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'music'
+    root.mkdir()
+    source = root / 'Old - Song.mp3'
+    target = root / 'Dr. Dre, Snoop Dogg - Song.mp3'
+    numbered = root / 'Dr. Dre, Snoop Dogg - Song (1).mp3'
+    synthetic_audio(source, artist='Dr. Dre/Snoop Dogg', title='Song')
+    shutil.copyfile(source, numbered)
+    single = root / 'Dr. DreSnoop Dogg - Song.mp3'
+    synthetic_audio(single, artist='Dr. DreSnoop Dogg', title='Song')
+    single_copy = root / 'Dr. DreSnoop Dogg - Song (1).mp3'
+    shutil.copyfile(single, single_copy)
+    before = snapshot(root)
+    _, report = run_cli(
+        tmp_path, monkeypatch, ['deep', 'run', str(root), '1', 'y', 'n'], dry_run=True
+    )
+    ops = report_operations(report)
+    assert [op['target'] for op in ops if op.get('kind') == 'rename'] == [str(target)]
+    assert [op['path'] for op in ops if op.get('kind') == 'duplicate_delete'] == [
+        str(single_copy)
+    ]
+    assert snapshot(root) == before
 
 
 @windows

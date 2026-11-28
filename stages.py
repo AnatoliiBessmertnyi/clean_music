@@ -14,6 +14,7 @@ from file_state import OperationStatus
 from interactor import UserInteractor, prompt_command
 from naming import (
     build_safe_filename,
+    filename_artist,
     normalize_artist_separators,
     normalize_dash,
     normalize_feat_pair,
@@ -429,13 +430,13 @@ class TagRenamingStage:
             if tags:
                 artist = remove_junk(str(tags.artist))
                 title = remove_junk(str(tags.title))
-                raw_name = f'{artist} - {title}'
+                raw_name = f'{filename_artist(artist)} - {title}'
                 raw_name = normalize_title_spacing(raw_name)
                 user_already_chose = False
 
                 invalid_chars = set(INVALID_FILENAME_CHARS.findall(raw_name))
-                if invalid_chars:
-                    problem_key = self._invalid_name_group(raw_name, invalid_chars)
+                if invalid_chars or '/' in artist:
+                    problem_key = self._invalid_name_group(artist, title, invalid_chars)
 
                     if self._already_sanitized(raw_name, f.stem, problem_key):
                         continue
@@ -836,14 +837,14 @@ class TagRenamingStage:
 
             artist = remove_junk(str(tags.artist))
             title = remove_junk(str(tags.title))
-            raw_name = f'{artist} - {title}'
+            raw_name = f'{filename_artist(artist)} - {title}'
             raw_name = normalize_title_spacing(raw_name)
 
             invalid_chars = set(INVALID_FILENAME_CHARS.findall(raw_name))
-            if not invalid_chars:
+            if not invalid_chars and '/' not in artist:
                 continue
 
-            problem_key = self._invalid_name_group(raw_name, invalid_chars)
+            problem_key = self._invalid_name_group(artist, title, invalid_chars)
             if self._already_sanitized(raw_name, f.stem, problem_key):
                 continue
 
@@ -889,7 +890,7 @@ class TagRenamingStage:
         if problem_key == 'bilingual_title':
             interactor.display('оставить первое название')
         elif problem_key == 'artist_name':
-            interactor.display("удалить '/'")
+            interactor.display('сохранить границы исполнителей в имени файла')
         else:
             interactor.display(f"удалить '{chars_str}'")
 
@@ -935,7 +936,7 @@ class TagRenamingStage:
             return ('skip', {})
 
         if problem_key == 'artist_name':
-            interactor.display("  1. Удалить '/' из имени [по умолчанию]")
+            interactor.display('  1. Использовать предложенное имя [по умолчанию]')
             interactor.display('  2. Ввести имя вручную для каждого файла')
             interactor.display('  3. Пропустить все файлы')
 
@@ -987,11 +988,10 @@ class TagRenamingStage:
         )
 
     @staticmethod
-    def _invalid_name_group(raw_name: str, invalid_chars: set[str]) -> str:
+    def _invalid_name_group(artist: str, title: str, invalid_chars: set[str]) -> str:
+        if '/' in artist:
+            return 'artist_name'
         if '/' in invalid_chars:
-            artist, _, title = raw_name.partition(' - ')
-            if '/' in artist:
-                return 'artist_name'
             if title_separator(title) is not None:
                 return 'bilingual_title'
             if invalid_chars == {'/'}:

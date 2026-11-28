@@ -102,6 +102,18 @@ class TestBuildSafeFilename:
         result = build_safe_filename('Artist', 'Title: Subtitle', '.mp3')
         assert result == 'Artist - Title Subtitle.mp3'
 
+    @pytest.mark.parametrize(
+        ('artist', 'expected'),
+        [
+            ('Armin van Buuren/Ana Criado', 'Armin van Buuren, Ana Criado'),
+            ('Dr. Dre/Snoop Dogg', 'Dr. Dre, Snoop Dogg'),
+            ('Баста /Скриптонит/  SunSay', 'Баста, Скриптонит, SunSay'),
+            ('Guest/AC/DC/Other', 'Guest, ACDC, Other'),
+        ],
+    )
+    def test_artist_list(self, artist: str, expected: str) -> None:
+        assert build_safe_filename(artist, 'Title', '.mp3') == f'{expected} - Title.mp3'
+
     def test_question_mark_removed(self) -> None:
         result = build_safe_filename('Artist', 'What?', '.mp3')
         assert result == 'Artist - What.mp3'

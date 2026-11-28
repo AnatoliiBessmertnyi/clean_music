@@ -138,9 +138,12 @@ def test_tag_writing_fills_only_missing_field(
 
 @pytest.mark.usefixtures('model_platform_guard')
 @pytest.mark.parametrize('dry_run', [True, pytest.param(False, marks=windows)])
-@pytest.mark.parametrize('artist', ['AC/DC', 'Исполнитель/Группа'])
+@pytest.mark.parametrize(
+    ('artist', 'file_artist'),
+    [('AC/DC', 'ACDC'), ('Исполнитель/Группа', 'Исполнитель, Группа')],
+)
 def test_tag_renaming_preserves_metadata_on_second_pass(
-    tmp_path: Path, dry_run: bool, artist: str
+    tmp_path: Path, dry_run: bool, artist: str, file_artist: str
 ) -> None:
     source = tmp_path / 'Песня.mp3'
     source.touch()
@@ -150,10 +153,7 @@ def test_tag_renaming_preserves_metadata_on_second_pass(
     )
     repo.writes.clear()
     expected = AudioTags(artist, 'Песня (Live) [A/B Remix] (feat. Ирина)')
-    target = (
-        tmp_path
-        / f'{artist.replace("/", "")} - Песня (Live) [AB Remix] (feat. Ирина).mp3'
-    )
+    target = tmp_path / f'{file_artist} - Песня (Live) [AB Remix] (feat. Ирина).mp3'
     admit(ctx, source)
     stage = stages.TagRenamingStage()
 
