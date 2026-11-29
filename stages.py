@@ -488,6 +488,10 @@ class TagRenamingStage:
                 new_name = f'{proposed}{f.suffix}'
                 if new_name == f.name:
                     continue
+                if _file_executor.truncation_reason(
+                    f, f.with_name(new_name), ctx, interactor
+                ):
+                    continue
                 if ambiguous:
                     interactor.display(
                         f'  Разная пунктуация в уточнениях: {f.name} → {new_name}'

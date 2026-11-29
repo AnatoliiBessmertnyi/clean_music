@@ -199,6 +199,23 @@ def test_manual_input_skips_metadata_read_error(tmp_path: Path) -> None:
     assert any('обработка тегов пропущена' in message for message in ui.messages)
 
 
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize('existing_artist', ['', 'In Flame'])
+def test_partial_tags_keep_complete_artist_in_modeled_name(
+    tmp_path: Path, existing_artist: str
+) -> None:
+    path = write_mp3(tmp_path / 'In Flames - Drained.mp3', artist=existing_artist)
+    ctx, repo, ui = SessionContext(True, False), TagRepository(), Interactor('y')
+    admit(ctx, path)
+    assert stages.TagWritingStage().execute([path], ctx, repo, ui) == [path]
+    assert repo.get_tags(path).tags == AudioTags(
+        existing_artist or 'In Flames', 'Drained'
+    )
+    assert any('потеря окончания' in msg for msg in ui.messages) == bool(
+        existing_artist
+    )
+
+
 @pytest.mark.parametrize('answer', ['N', 'ошибка'])
 def test_invalid_filename_group_skip_never_calls_rename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
