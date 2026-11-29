@@ -80,6 +80,10 @@ class TestRemoveJunk:
     def test_muzmo(self) -> None:
         assert remove_junk('Artist - Title [muzmo.ru]') == 'Artist - Title'
 
+    def test_new_rap_marker(self) -> None:
+        assert remove_junk('Новый Рэп (Live) [НОВЫЙ РЭП]') == 'Новый Рэп (Live)'
+        assert remove_junk('Title [Новый Рэп Remix]') == 'Title [Новый Рэп Remix]'
+
     def test_no_junk(self) -> None:
         assert remove_junk('Artist - Title') == 'Artist - Title'
 
