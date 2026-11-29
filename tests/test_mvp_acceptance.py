@@ -342,13 +342,17 @@ def report_operations(report: str) -> list[dict]:
 
 
 @windows
-def test_safe_rejects_truncation_after_dash_normalization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize('mode', ['safe', 'deep'])
+def test_rejects_truncation_after_name_normalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
 ) -> None:
     root = tmp_path / 'music'
     root.mkdir()
     files = [
-        ('In Flames — Drained', 'In Flame', 'Drained'),
+        ('In Flames  — Drained', 'In Flame', 'Drained'),
         ('U2 - With Or Without You', 'U2', 'With Or Without Yo'),
         (
             'Iron Maiden - The Thin Line Between Love and Hate',
@@ -359,21 +363,27 @@ def test_safe_rejects_truncation_after_dash_normalization(
     for name, artist, title in files:
         write_mp3(root / f'{name}.mp3', artist=artist, title=title)
     before = snapshot(root)
+    start = ['deep', 'run'] if mode == 'deep' else ['safe']
     for dry_run in (True, False):
         _, report = run_cli(
-            tmp_path, monkeypatch, ['safe', str(root), 'y'], dry_run=dry_run
+            tmp_path, monkeypatch, [*start, str(root), 'y'], dry_run=dry_run
         )
         blocks = [
             op for op in report_operations(report) if op.get('result') == 'блокировка'
         ]
-        assert {Path(op['path']).stem for op in blocks} == {
-            name.replace('—', '-') for name, _, _ in files
+        assert {(Path(op['path']).stem, Path(op['target']).stem) for op in blocks} == {
+            (name.replace('  —', ' -'), f'{artist} - {title}')
+            for name, artist, title in files
         }
-        assert 'потеря окончания' in capsys.readouterr().out
-        assert all(op['reason'] in report for op in blocks)
+        output = capsys.readouterr().out
+        for op in blocks:
+            assert op['kind'] == 'rename' and 'потеря окончания' in op['reason']
+            assert op['reason'] in output and op['reason'] in report
         for name, _, _ in files:
-            actual = name if dry_run else name.replace('—', '-')
+            actual = name if dry_run else name.replace('  —', ' -')
             assert (root / f'{actual}.mp3').read_bytes() == before[f'{name}.mp3']
+        if dry_run:
+            assert snapshot(root) == before
 
 
 @windows

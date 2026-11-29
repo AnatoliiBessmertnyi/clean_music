@@ -37,7 +37,7 @@ class FileExecutor:
     def truncation_reason(
         source: Path, target: Path, ctx: SessionContext, interactor: UserInteractor
     ) -> str:
-        if ctx.deep or source.stem == target.stem:
+        if source.stem == target.stem:
             return ''
         before = parse_artist_title(remove_junk(source.stem))
         after = parse_artist_title(remove_junk(target.stem))
