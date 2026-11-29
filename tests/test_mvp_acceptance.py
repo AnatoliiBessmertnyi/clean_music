@@ -530,7 +530,7 @@ def test_safe_ambiguous_qualifier_choice(
     if occupied:
         synthetic_audio(target, title=title, frequency=660)
     target_before = target.read_bytes() if occupied else None
-    _, skipped = run_cli(tmp_path, monkeypatch, ['safe', str(root), *strategy, ''])
+    _, skipped = run_cli(tmp_path, monkeypatch, ['safe', str(root), *strategy, 'n'])
     assert not any(
         op.get('kind') in ('rename', 'tags') for op in report_operations(skipped)
     )
@@ -555,6 +555,55 @@ def test_safe_ambiguous_qualifier_choice(
         assert target.read_bytes() == original
         _, repeated = run_cli(tmp_path, monkeypatch, ['safe', str(root), *strategy])
         assert not any(op.get('kind') == 'rename' for op in report_operations(repeated))
+
+
+@windows
+@pytest.mark.parametrize(
+    ('answers', 'selected'),
+    [
+        ([''], {0, 1}),
+        (['t'], {0, 1}),
+        (['n'], set()),
+        (['invalid'], set()),
+        (['i', 't', ''], {0}),
+    ],
+)
+def test_safe_qualifier_group(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[str],
+    selected: set[int],
+) -> None:
+    root = tmp_path / 'music'
+    root.mkdir()
+    originals = []
+    targets = []
+    for artist in ('First', 'Second'):
+        source = root / f'{artist} - Song (Original_ 2022 Remaster).mp3'
+        write_mp3(source, artist=artist, title='Song (Original; 2022 Remaster)')
+        originals.append(source)
+        targets.append(source.with_name(source.name.replace('_', ';')))
+    before = snapshot(root)
+    for dry_run in (True, False):
+        prompts, report = run_cli(
+            tmp_path, monkeypatch, ['safe', str(root), *answers], dry_run=dry_run
+        )
+        assert (
+            sum(
+                'для всей показанной группы' in call.args[0]
+                for call in prompts.call_args_list
+            )
+            == 1
+        )
+        assert 'Решение для группы' in report
+        renames = [op for op in report_operations(report) if op.get('kind') == 'rename']
+        assert {op['target'] for op in renames} == {str(targets[i]) for i in selected}
+        for i, source in enumerate(originals):
+            assert f'{source.name} → {targets[i].name}' in report
+            current = targets[i] if i in selected and not dry_run else source
+            assert current.read_bytes() == before[source.name]
+        if dry_run:
+            assert snapshot(root) == before
 
 
 @windows
@@ -631,7 +680,7 @@ def test_safe_legacy_quotes_preserve_whole_name_until_explicit_choice(
     original = source.read_bytes()
     for dry_run in (True, False):
         _, report = run_cli(
-            tmp_path, monkeypatch, ['safe', str(root), '', ''], dry_run=dry_run
+            tmp_path, monkeypatch, ['safe', str(root), '', 'n'], dry_run=dry_run
         )
         assert not any(
             op.get('kind') in ('rename', 'tags') for op in report_operations(report)

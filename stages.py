@@ -415,6 +415,7 @@ class TagRenamingStage:
                 strategies[problem_key] = (strategy, params)
 
         confirmed: list[tuple[int, Path, str]] = []
+        punctuation: list[tuple[int, Path, str]] = []
         safe_candidates: list[tuple[int, Path, str]] = []
         mismatch_candidates: list[tuple[Path, str, str]] = []
         missing: list[Path] = []
@@ -493,6 +494,9 @@ class TagRenamingStage:
                 ):
                     continue
                 if ambiguous:
+                    if not ctx.deep:
+                        punctuation.append((position, f, new_name))
+                        continue
                     interactor.display(
                         f'  Разная пунктуация в уточнениях: {f.name} → {new_name}'
                     )
@@ -513,6 +517,8 @@ class TagRenamingStage:
                 missing.append(f)
 
         resulting_files = files.copy()
+        if punctuation:
+            confirmed.extend(self._choose_qualifier_names(punctuation, interactor))
         if safe_candidates:
             labels = [f'{f.name}  ->  {new_name}' for _, f, new_name in safe_candidates]
             selected_indices = select_indices(
@@ -560,6 +566,48 @@ class TagRenamingStage:
         self._pending_mismatches = mismatch_candidates
 
         return resulting_files
+
+    @staticmethod
+    def _choose_qualifier_names(
+        candidates: list[tuple[int, Path, str]], interactor: UserInteractor
+    ) -> list[tuple[int, Path, str]]:
+        interactor.display('Разная пунктуация в уточнениях:')
+        for _, path, name in candidates:
+            interactor.display(f'  {path.name} → {name}')
+        choice = prompt_command(
+            interactor,
+            'Enter или t — написание из тегов для всей показанной группы, '
+            'n — оставить все имена, i — выбирать по файлам: ',
+            default='t',
+        )
+        actions = {
+            't': 'написание из тегов',
+            'n': 'оставить все имена',
+            'i': 'по файлам',
+        }
+        interactor.display(
+            f'Решение для группы: {actions.get(choice, "неверный ввод, сохранить имена")}'
+        )
+        selected = []
+        for candidate in candidates:
+            _, path, name = candidate
+            apply = choice == 't'
+            if choice == 'i':
+                apply = (
+                    prompt_command(
+                        interactor,
+                        f'{path.name} → {name}: t — из тегов, Enter — оставить имя: ',
+                        default='n',
+                    )
+                    == 't'
+                )
+            if apply:
+                selected.append(candidate)
+            interactor.display(
+                f'{path.name}: '
+                + (f'выбрано имя {name}' if apply else 'оставлено исходное имя')
+            )
+        return selected
 
     # === Подэтап 3.4: обработка расхождений ===
 
