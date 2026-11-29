@@ -138,9 +138,12 @@ def test_tag_writing_fills_only_missing_field(
 
 @pytest.mark.usefixtures('model_platform_guard')
 @pytest.mark.parametrize('dry_run', [True, pytest.param(False, marks=windows)])
-@pytest.mark.parametrize('artist', ['AC/DC', 'Исполнитель/Группа'])
+@pytest.mark.parametrize(
+    ('artist', 'file_artist'),
+    [('AC/DC', 'ACDC'), ('Исполнитель/Группа', 'Исполнитель, Группа')],
+)
 def test_tag_renaming_preserves_metadata_on_second_pass(
-    tmp_path: Path, dry_run: bool, artist: str
+    tmp_path: Path, dry_run: bool, artist: str, file_artist: str
 ) -> None:
     source = tmp_path / 'Песня.mp3'
     source.touch()
@@ -150,10 +153,7 @@ def test_tag_renaming_preserves_metadata_on_second_pass(
     )
     repo.writes.clear()
     expected = AudioTags(artist, 'Песня (Live) [A/B Remix] (feat. Ирина)')
-    target = (
-        tmp_path
-        / f'{artist.replace("/", "")} - Песня (Live) [AB Remix] (feat. Ирина).mp3'
-    )
+    target = tmp_path / f'{file_artist} - Песня (Live) [AB Remix] (feat. Ирина).mp3'
     admit(ctx, source)
     stage = stages.TagRenamingStage()
 
@@ -197,6 +197,23 @@ def test_manual_input_skips_metadata_read_error(tmp_path: Path) -> None:
     assert not ui.prompts
     assert not ctx.missing_files
     assert any('обработка тегов пропущена' in message for message in ui.messages)
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize('existing_artist', ['', 'In Flame'])
+def test_partial_tags_keep_complete_artist_in_modeled_name(
+    tmp_path: Path, existing_artist: str
+) -> None:
+    path = write_mp3(tmp_path / 'In Flames - Drained.mp3', artist=existing_artist)
+    ctx, repo, ui = SessionContext(True, False), TagRepository(), Interactor('y')
+    admit(ctx, path)
+    assert stages.TagWritingStage().execute([path], ctx, repo, ui) == [path]
+    assert repo.get_tags(path).tags == AudioTags(
+        existing_artist or 'In Flames', 'Drained'
+    )
+    assert any('потеря окончания' in msg for msg in ui.messages) == bool(
+        existing_artist
+    )
 
 
 @pytest.mark.parametrize('answer', ['N', 'ошибка'])

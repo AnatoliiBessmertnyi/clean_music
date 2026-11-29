@@ -199,6 +199,13 @@ def preserve_name_qualifiers(stem: str, source_stem: str, raw_name: str = '') ->
     return source_stem if ambiguous else proposed
 
 
+def filename_artist(artist: str) -> str:
+    if '/' not in artist:
+        return artist
+    artist = re.sub(r'\b(AC)/(DC)\b', r'\1\2', artist, flags=re.IGNORECASE)
+    return ', '.join(part.strip() for part in artist.split('/') if part.strip())
+
+
 def build_safe_filename(
     artist: str, title: str, extension: str, *, source_stem: str = ''
 ) -> str:
@@ -218,6 +225,7 @@ def build_safe_filename(
         >>> build_safe_filename("AC/DC", "Back in Black", ".mp3")
         'ACDC - Back in Black.mp3'
     """
+    artist = filename_artist(artist)
     original_title = title
     base, groups = split_qualifiers(title)
     if groups and '/' in title:

@@ -7,6 +7,8 @@ from audio_verification import find_ffprobe
 from context import SessionContext
 from file_state import FileRecord, OperationResult, OperationStatus
 from interactor import UserInteractor
+from naming import remove_junk, split_qualifiers
+from parsing import parse_artist_title
 from pipeline_utils import modification_allowed, safe_rename
 from report_events import log_operation
 from tag_publication import PublicationError, publish_tags
@@ -30,6 +32,40 @@ _RENAME_RESULTS = {
 class FileExecutor:
     def __init__(self, rename_fn: RenameFn = safe_rename) -> None:
         self._rename_fn = rename_fn
+
+    @staticmethod
+    def truncation_reason(
+        source: Path, target: Path, ctx: SessionContext, interactor: UserInteractor
+    ) -> str:
+        if ctx.deep or source.stem == target.stem:
+            return ''
+        before = parse_artist_title(remove_junk(source.stem))
+        after = parse_artist_title(remove_junk(target.stem))
+        if before and after:
+            for field, old, new in zip(
+                ('исполнителя', 'названия'), before, after, strict=True
+            ):
+                old_base, _ = split_qualifiers(old)
+                new_base, _ = split_qualifiers(new)
+                old_key, new_key = (
+                    ''.join(c for c in value.casefold() if c.isalnum())
+                    for value in (old_base, new_base)
+                )
+                if new_key and old_key != new_key and old_key.startswith(new_key):
+                    reason = f'потеря окончания {field}: {old} → {new}'
+                    interactor.display(
+                        f'{source.name} → {target.name}: блокировка, {reason}'
+                    )
+                    log_operation(
+                        'rename',
+                        source,
+                        'блокировка',
+                        reason,
+                        target=target,
+                        proposed=ctx.dry_run,
+                    )
+                    return reason
+        return ''
 
     def write_tags(
         self,
@@ -161,6 +197,9 @@ class FileExecutor:
         if str(record.path.absolute()) != str(old_path.absolute()):
             old_path = record.path
         target = new_path.absolute()
+        reason = self.truncation_reason(old_path, target, ctx, interactor)
+        if reason:
+            return OperationResult(OperationStatus.ERROR, old_path, reason)
         status, path = self._rename_fn(old_path, new_path, ctx, repo, interactor)
         try:
             operation_status, default_reason = _RENAME_RESULTS[status]

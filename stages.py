@@ -14,6 +14,7 @@ from file_state import OperationStatus
 from interactor import UserInteractor, prompt_command
 from naming import (
     build_safe_filename,
+    filename_artist,
     normalize_artist_separators,
     normalize_dash,
     normalize_feat_pair,
@@ -414,6 +415,7 @@ class TagRenamingStage:
                 strategies[problem_key] = (strategy, params)
 
         confirmed: list[tuple[int, Path, str]] = []
+        punctuation: list[tuple[int, Path, str]] = []
         safe_candidates: list[tuple[int, Path, str]] = []
         mismatch_candidates: list[tuple[Path, str, str]] = []
         missing: list[Path] = []
@@ -429,13 +431,13 @@ class TagRenamingStage:
             if tags:
                 artist = remove_junk(str(tags.artist))
                 title = remove_junk(str(tags.title))
-                raw_name = f'{artist} - {title}'
+                raw_name = f'{filename_artist(artist)} - {title}'
                 raw_name = normalize_title_spacing(raw_name)
                 user_already_chose = False
 
                 invalid_chars = set(INVALID_FILENAME_CHARS.findall(raw_name))
-                if invalid_chars:
-                    problem_key = self._invalid_name_group(raw_name, invalid_chars)
+                if invalid_chars or '/' in artist:
+                    problem_key = self._invalid_name_group(artist, title, invalid_chars)
 
                     if self._already_sanitized(raw_name, f.stem, problem_key):
                         continue
@@ -487,7 +489,14 @@ class TagRenamingStage:
                 new_name = f'{proposed}{f.suffix}'
                 if new_name == f.name:
                     continue
+                if _file_executor.truncation_reason(
+                    f, f.with_name(new_name), ctx, interactor
+                ):
+                    continue
                 if ambiguous:
+                    if not ctx.deep:
+                        punctuation.append((position, f, new_name))
+                        continue
                     interactor.display(
                         f'  Разная пунктуация в уточнениях: {f.name} → {new_name}'
                     )
@@ -508,6 +517,8 @@ class TagRenamingStage:
                 missing.append(f)
 
         resulting_files = files.copy()
+        if punctuation:
+            confirmed.extend(self._choose_qualifier_names(punctuation, interactor))
         if safe_candidates:
             labels = [f'{f.name}  ->  {new_name}' for _, f, new_name in safe_candidates]
             selected_indices = select_indices(
@@ -555,6 +566,48 @@ class TagRenamingStage:
         self._pending_mismatches = mismatch_candidates
 
         return resulting_files
+
+    @staticmethod
+    def _choose_qualifier_names(
+        candidates: list[tuple[int, Path, str]], interactor: UserInteractor
+    ) -> list[tuple[int, Path, str]]:
+        interactor.display('Разная пунктуация в уточнениях:')
+        for _, path, name in candidates:
+            interactor.display(f'  {path.name} → {name}')
+        choice = prompt_command(
+            interactor,
+            'Enter или t — написание из тегов для всей показанной группы, '
+            'n — оставить все имена, i — выбирать по файлам: ',
+            default='t',
+        )
+        actions = {
+            't': 'написание из тегов',
+            'n': 'оставить все имена',
+            'i': 'по файлам',
+        }
+        interactor.display(
+            f'Решение для группы: {actions.get(choice, "неверный ввод, сохранить имена")}'
+        )
+        selected = []
+        for candidate in candidates:
+            _, path, name = candidate
+            apply = choice == 't'
+            if choice == 'i':
+                apply = (
+                    prompt_command(
+                        interactor,
+                        f'{path.name} → {name}: t — из тегов, Enter — оставить имя: ',
+                        default='n',
+                    )
+                    == 't'
+                )
+            if apply:
+                selected.append(candidate)
+            interactor.display(
+                f'{path.name}: '
+                + (f'выбрано имя {name}' if apply else 'оставлено исходное имя')
+            )
+        return selected
 
     # === Подэтап 3.4: обработка расхождений ===
 
@@ -836,14 +889,14 @@ class TagRenamingStage:
 
             artist = remove_junk(str(tags.artist))
             title = remove_junk(str(tags.title))
-            raw_name = f'{artist} - {title}'
+            raw_name = f'{filename_artist(artist)} - {title}'
             raw_name = normalize_title_spacing(raw_name)
 
             invalid_chars = set(INVALID_FILENAME_CHARS.findall(raw_name))
-            if not invalid_chars:
+            if not invalid_chars and '/' not in artist:
                 continue
 
-            problem_key = self._invalid_name_group(raw_name, invalid_chars)
+            problem_key = self._invalid_name_group(artist, title, invalid_chars)
             if self._already_sanitized(raw_name, f.stem, problem_key):
                 continue
 
@@ -889,7 +942,7 @@ class TagRenamingStage:
         if problem_key == 'bilingual_title':
             interactor.display('оставить первое название')
         elif problem_key == 'artist_name':
-            interactor.display("удалить '/'")
+            interactor.display('сохранить границы исполнителей в имени файла')
         else:
             interactor.display(f"удалить '{chars_str}'")
 
@@ -935,7 +988,7 @@ class TagRenamingStage:
             return ('skip', {})
 
         if problem_key == 'artist_name':
-            interactor.display("  1. Удалить '/' из имени [по умолчанию]")
+            interactor.display('  1. Использовать предложенное имя [по умолчанию]')
             interactor.display('  2. Ввести имя вручную для каждого файла')
             interactor.display('  3. Пропустить все файлы')
 
@@ -987,11 +1040,10 @@ class TagRenamingStage:
         )
 
     @staticmethod
-    def _invalid_name_group(raw_name: str, invalid_chars: set[str]) -> str:
+    def _invalid_name_group(artist: str, title: str, invalid_chars: set[str]) -> str:
+        if '/' in artist:
+            return 'artist_name'
         if '/' in invalid_chars:
-            artist, _, title = raw_name.partition(' - ')
-            if '/' in artist:
-                return 'artist_name'
             if title_separator(title) is not None:
                 return 'bilingual_title'
             if invalid_chars == {'/'}:
