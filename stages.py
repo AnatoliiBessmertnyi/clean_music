@@ -494,19 +494,7 @@ class TagRenamingStage:
                 ):
                     continue
                 if ambiguous:
-                    if not ctx.deep:
-                        punctuation.append((position, f, new_name))
-                        continue
-                    interactor.display(
-                        f'  Разная пунктуация в уточнениях: {f.name} → {new_name}'
-                    )
-                    choice = prompt_command(
-                        interactor,
-                        '  t — выбрать написание из тегов, Enter — оставить имя: ',
-                        default='n',
-                    )
-                    if choice == 't':
-                        confirmed.append((position, f, new_name))
+                    punctuation.append((position, f, new_name))
                     continue
 
                 if user_already_chose or self._titles_match(file_title, title):

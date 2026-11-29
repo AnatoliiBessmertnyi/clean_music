@@ -568,11 +568,13 @@ def test_safe_ambiguous_qualifier_choice(
         (['i', 't', ''], {0}),
     ],
 )
-def test_safe_qualifier_group(
+@pytest.mark.parametrize('mode', ['safe', 'deep'])
+def test_qualifier_group(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     answers: list[str],
     selected: set[int],
+    mode: str,
 ) -> None:
     root = tmp_path / 'music'
     root.mkdir()
@@ -584,9 +586,10 @@ def test_safe_qualifier_group(
         originals.append(source)
         targets.append(source.with_name(source.name.replace('_', ';')))
     before = snapshot(root)
+    start = ['deep', 'run'] if mode == 'deep' else ['safe']
     for dry_run in (True, False):
         prompts, report = run_cli(
-            tmp_path, monkeypatch, ['safe', str(root), *answers], dry_run=dry_run
+            tmp_path, monkeypatch, [*start, str(root), *answers], dry_run=dry_run
         )
         assert (
             sum(
@@ -600,6 +603,12 @@ def test_safe_qualifier_group(
         assert {op['target'] for op in renames} == {str(targets[i]) for i in selected}
         for i, source in enumerate(originals):
             assert f'{source.name} → {targets[i].name}' in report
+            decision = (
+                f'выбрано имя {targets[i].name}'
+                if i in selected
+                else 'оставлено исходное имя'
+            )
+            assert f'{source.name}: {decision}' in report
             current = targets[i] if i in selected and not dry_run else source
             assert current.read_bytes() == before[source.name]
         if dry_run:
@@ -607,7 +616,7 @@ def test_safe_qualifier_group(
 
 
 @windows
-@pytest.mark.parametrize('choice', ['', 't'])
+@pytest.mark.parametrize('choice', ['n', '', 't'])
 def test_deep_qualifier_choice_before_duplicate_analysis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice: str
 ) -> None:
@@ -625,17 +634,17 @@ def test_deep_qualifier_choice_before_duplicate_analysis(
     ops = report_operations(report)
     renamed = [op['target'] for op in ops if op.get('kind') == 'rename']
     deletes = [op['path'] for op in ops if op.get('kind') == 'duplicate_delete']
-    assert renamed == ([str(root / f'Artist - {title}.mp3')] if choice else [])
-    assert deletes == ([str(numbered)] if choice else [])
+    assert renamed == ([str(root / f'Artist - {title}.mp3')] if choice != 'n' else [])
+    assert deletes == ([str(numbered)] if choice != 'n' else [])
     assert 'Уточнения (имя): Original; 2022 Remaster' in report
-    if not choice:
+    if choice == 'n':
         assert 'Уточнения (имя): Original_ 2022 Remaster' in report
         assert 'Выбор копии пропущен' in report
     assert snapshot(root) == before
 
 
 @windows
-@pytest.mark.parametrize('choice', ['', 't'])
+@pytest.mark.parametrize('choice', ['n', 't'])
 @pytest.mark.parametrize(
     'source_group', ['from _Work_', 'from _Work-', 'from _22Work_22']
 )
@@ -659,11 +668,11 @@ def test_deep_quote_projection_is_not_duplicate_evidence(
     )
     ops = report_operations(report)
     assert [op['target'] for op in ops if op.get('kind') == 'rename'] == (
-        [str(target)] if choice else []
+        [str(target)] if choice == 't' else []
     )
     assert not any(op.get('kind') == 'duplicate_delete' for op in ops)
     assert 'Уточнения (имя): from Work' in report
-    if not choice:
+    if choice == 'n':
         assert f'Уточнения (имя): {source_group}' in report
     assert snapshot(root) == before
 
