@@ -10,7 +10,7 @@ from config import (
 )
 from context import SessionContext
 from file_operations import FileExecutor
-from file_state import OperationStatus
+from file_state import OperationResult, OperationStatus
 from interactor import UserInteractor, prompt_command
 from naming import (
     build_safe_filename,
@@ -40,7 +40,7 @@ from pipeline_utils import (
     select_indices,
 )
 from strategies import StrategyFactory
-from tag_repository import MetadataRead, ReadStatus, TagRepository
+from tag_repository import AudioTags, MetadataRead, ReadStatus, TagRepository
 
 _file_executor = FileExecutor()
 
@@ -220,6 +220,71 @@ class NormalizationStage:
 class TagRenamingStage:
     """Этап 3: Переименование файлов по тегам с нормализацией метаданных."""
 
+    def __init__(self) -> None:
+        self._pending_v23: dict[Path, tuple[AudioTags, AudioTags]] = {}
+
+    def _tags(self, path: Path, repo: TagRepository) -> AudioTags | None:
+        pending = self._pending_v23.get(path)
+        return pending[1] if pending else repo.get_tags(path).complete_tags
+
+    def _stage_tags(
+        self,
+        path: Path,
+        artist: str,
+        title: str,
+        ctx: SessionContext,
+        repo: TagRepository,
+        interactor: UserInteractor,
+    ) -> bool:
+        if _file_executor.is_deep_v23(path, ctx):
+            original = repo.get_tags(path).complete_tags
+            if original is not None:
+                pending = self._pending_v23.get(path)
+                self._pending_v23[path] = (
+                    pending[0] if pending else original,
+                    AudioTags(artist, title),
+                )
+                interactor.display(
+                    f'{path.name}: теги подготовлены до выбора конечного имени'
+                )
+            return False
+        return _update_tags(path, artist, title, ctx, repo, interactor)
+
+    def _rename(
+        self,
+        path: Path,
+        target: Path,
+        ctx: SessionContext,
+        repo: TagRepository,
+        interactor: UserInteractor,
+    ) -> OperationResult:
+        pending = self._pending_v23.pop(path, None)
+        if pending:
+            original, tags = pending
+            return _file_executor.write_v23(
+                path,
+                target,
+                tags.artist,
+                tags.title,
+                ctx,
+                repo,
+                interactor,
+                expected=original,
+            )
+        return _file_executor.rename(path, target, ctx, repo, interactor)
+
+    def _use_filename_tags(
+        self,
+        path: Path,
+        artist: str,
+        title: str,
+        ctx: SessionContext,
+        repo: TagRepository,
+        interactor: UserInteractor,
+    ) -> bool:
+        self._pending_v23.pop(path, None)
+        return _update_tags(path, artist, title, ctx, repo, interactor)
+
     @property
     def name(self) -> str:
         return 'Переименование по тегам'
@@ -231,6 +296,7 @@ class TagRenamingStage:
         repo: TagRepository,
         interactor: UserInteractor,
     ) -> list[Path]:
+        self._pending_v23.clear()
         files = ctx.present_paths(ctx.file_ids(files))
         interactor.display(
             '\n  [Подэтап 3.1] Нормализация участников (feat./ft./featuring)'
@@ -249,6 +315,11 @@ class TagRenamingStage:
 
         interactor.display('\n  [Подэтап 3.4] Обработка расхождений имён и тегов')
         files = self._handle_mismatches(files, ctx, repo, interactor)
+        for path in self._pending_v23:
+            interactor.display(
+                f'{path.name}: связанное переименование пропущено, исходные теги сохранены'
+            )
+        self._pending_v23.clear()
 
         interactor.display('\n' + '=' * 60)
         interactor.display('  Этап нормализации тегов и имён завершён.')
@@ -268,7 +339,7 @@ class TagRenamingStage:
     ) -> list[Path]:
         feat_candidates: list[tuple[Path, str, str, str, str, str]] = []
         for f in files:
-            tags = repo.get_tags(f).complete_tags
+            tags = self._tags(f, repo)
             if not tags:
                 continue
 
@@ -319,7 +390,7 @@ class TagRenamingStage:
         normalized_count = 0
         for i in selected_indices:
             f, _, _, new_artist, new_title, _ = feat_candidates[i]
-            if _update_tags(f, new_artist, new_title, ctx, repo, interactor):
+            if self._stage_tags(f, new_artist, new_title, ctx, repo, interactor):
                 ctx.log_debug(f'Нормализован (feat.): {f.name}')
                 normalized_count += 1
 
@@ -339,7 +410,7 @@ class TagRenamingStage:
     ) -> list[Path]:
         sep_candidates: list[tuple[Path, str, str, str]] = []
         for f in files:
-            tags = repo.get_tags(f).complete_tags
+            tags = self._tags(f, repo)
             if not tags:
                 continue
             artist, title = str(tags.artist), str(tags.title)
@@ -371,7 +442,7 @@ class TagRenamingStage:
         for i in selected_indices:
             f, _, _, new_artist = sep_candidates[i]
             title = sep_candidates[i][2]
-            if _update_tags(f, new_artist, title, ctx, repo, interactor):
+            if self._stage_tags(f, new_artist, title, ctx, repo, interactor):
                 ctx.log_debug(f'Нормализован (разделители): {f.name}')
                 normalized_count += 1
 
@@ -423,7 +494,8 @@ class TagRenamingStage:
         for position, f in enumerate(files):
             file_title = extract_title_from_filename(f.stem)
             metadata = repo.get_tags(f)
-            tags = metadata.complete_tags
+            pending = self._pending_v23.get(f)
+            tags = pending[1] if pending else metadata.complete_tags
             ctx.log_debug(
                 f'Анализ: {f.name}, теги: {tags}, извлечённое название: {file_title!r}'
             )
@@ -440,6 +512,8 @@ class TagRenamingStage:
                     problem_key = self._invalid_name_group(artist, title, invalid_chars)
 
                     if self._already_sanitized(raw_name, f.stem, problem_key):
+                        if f in self._pending_v23:
+                            self._rename(f, f, ctx, repo, interactor)
                         continue
                     if problem_key in strategies:
                         strategy, params = strategies[problem_key]
@@ -488,10 +562,13 @@ class TagRenamingStage:
                 )
                 new_name = f'{proposed}{f.suffix}'
                 if new_name == f.name:
+                    if f in self._pending_v23:
+                        self._rename(f, f, ctx, repo, interactor)
                     continue
                 if _file_executor.truncation_reason(
                     f, f.with_name(new_name), ctx, interactor
                 ):
+                    self._pending_v23.pop(f, None)
                     continue
                 if ambiguous:
                     punctuation.append((position, f, new_name))
@@ -523,9 +600,7 @@ class TagRenamingStage:
 
             for position, old_path, new_name in confirmed:
                 new_path = old_path.with_name(new_name)
-                result = _file_executor.rename(
-                    old_path, new_path, ctx, repo, interactor
-                )
+                result = self._rename(old_path, new_path, ctx, repo, interactor)
 
                 if (
                     result.is_confirmed_change or result.is_model_change
@@ -619,7 +694,7 @@ class TagRenamingStage:
             if current is None:
                 continue
             f = current
-            tags = repo.get_tags(f).complete_tags
+            tags = self._tags(f, repo)
             if not tags:
                 continue
 
@@ -646,9 +721,7 @@ class TagRenamingStage:
         renamed_paths: dict[Path, Path] = {}
 
         def rename_by_tags(path: Path, new_name: str) -> None:
-            result = _file_executor.rename(
-                path, path.with_name(new_name), ctx, repo, interactor
-            )
+            result = self._rename(path, path.with_name(new_name), ctx, repo, interactor)
             if result.is_confirmed_change or result.is_model_change:
                 ctx.increment_stat('renamed_by_tags')
             if (
@@ -669,7 +742,7 @@ class TagRenamingStage:
         }
 
         for f, file_title, new_name in active_mismatch:
-            tags = repo.get_tags(f).complete_tags
+            tags = self._tags(f, repo)
             if not tags:
                 continue
             tag_artist, tag_title = tags.artist, tags.title
@@ -768,7 +841,9 @@ class TagRenamingStage:
                             if (
                                 proposed
                                 and proposed != (tag_artist, tag_title)
-                                and _update_tags(f, *proposed, ctx, repo, interactor)
+                                and self._use_filename_tags(
+                                    f, *proposed, ctx, repo, interactor
+                                )
                             ):
                                 ctx.log_debug(f'Теги обновлены из имени: {f.name}')
                                 ctx.increment_stat('tags_written')
@@ -837,7 +912,7 @@ class TagRenamingStage:
                         if (
                             parsed
                             and parsed != (tag_artist, tag_title)
-                            and _update_tags(
+                            and self._use_filename_tags(
                                 f, parsed[0], parsed[1], ctx, repo, interactor
                             )
                         ):
@@ -871,7 +946,7 @@ class TagRenamingStage:
         problems: dict[str, list[tuple[Path, str, str]]] = {}
 
         for f in files:
-            tags = repo.get_tags(f).complete_tags
+            tags = self._tags(f, repo)
             if not tags:
                 continue
 
@@ -1114,15 +1189,27 @@ class TagWritingStage:
                 interactor.display_error(f'{f.name}: запись тегов пропущена: {reason}')
                 continue
 
-            result = _file_executor.write_tags(f, artist, title, ctx, repo, interactor)
+            new_filename = build_safe_filename(
+                artist, title, f.suffix, source_stem=f.stem
+            )
+            combined = _file_executor.is_deep_v23(f, ctx)
+            if combined:
+                result = _file_executor.write_v23(
+                    f, f.with_name(new_filename), artist, title, ctx, repo, interactor
+                )
+            else:
+                result = _file_executor.write_tags(
+                    f, artist, title, ctx, repo, interactor
+                )
             if not (result.is_confirmed_change or result.is_model_change):
                 continue
             written_count += 1
             ctx.increment_stat('tags_written')
-            new_filename = build_safe_filename(
-                artist, title, f.suffix, source_stem=f.stem
-            )
             if new_filename != f.name:
+                if combined:
+                    ctx.increment_stat('renamed_by_tags')
+                    renamed_count += 1
+                    continue
                 renamed = _file_executor.rename(
                     f, f.with_name(new_filename), ctx, repo, interactor
                 )
@@ -1169,6 +1256,28 @@ class ArtistNormalizationStage:
     @property
     def name(self) -> str:
         return 'Нормализация имён исполнителей'
+
+    @staticmethod
+    def _target(
+        f: Path, new_full_artist: str, ctx: SessionContext, interactor: UserInteractor
+    ) -> Path | None:
+        parsed = parse_artist_title(f.stem)
+        if parsed and parsed[0] != new_full_artist:
+            raw_name = f'{new_full_artist} - {parsed[1]}'
+
+            if INVALID_FILENAME_CHARS.search(raw_name):
+                base_name = clean_filename_safely(raw_name, f.name, ctx, interactor)
+                if not base_name or base_name == 'SKIP':
+                    ctx.log_debug(f'Пропущен из-за недопустимых символов: {f.name}')
+                    return None
+            else:
+                base_name = raw_name
+
+            new_name = (
+                f'{preserve_name_qualifiers(base_name, f.stem, raw_name)}{f.suffix}'
+            )
+            return f.with_name(new_name)
+        return f
 
     def execute(
         self,
@@ -1245,36 +1354,41 @@ class ArtistNormalizationStage:
                     tags.artist,
                     flags=re.IGNORECASE,
                 )
-                result = _file_executor.write_tags(
-                    f, new_full_artist, tags.title, ctx, repo, interactor
-                )
+                combined = _file_executor.is_deep_v23(f, ctx)
+                if combined:
+                    target = self._target(f, new_full_artist, ctx, interactor)
+                    if target is None:
+                        continue
+                    result = _file_executor.write_v23(
+                        f,
+                        target,
+                        new_full_artist,
+                        tags.title,
+                        ctx,
+                        repo,
+                        interactor,
+                        expected=tags,
+                    )
+                else:
+                    result = _file_executor.write_tags(
+                        f, new_full_artist, tags.title, ctx, repo, interactor
+                    )
                 if not (result.is_confirmed_change or result.is_model_change):
                     continue
                 processed_files.add(file_id)
                 ctx.increment_stat('artists_normalized')
                 unique_normalized.add(key)
-
-                parsed = parse_artist_title(f.stem)
-                if parsed and parsed[0] != new_full_artist:
-                    raw_name = f'{new_full_artist} - {parsed[1]}'
-
-                    if INVALID_FILENAME_CHARS.search(raw_name):
-                        base_name = clean_filename_safely(
-                            raw_name, f.name, ctx, interactor
-                        )
-                        if not base_name or base_name == 'SKIP':
-                            ctx.log_debug(
-                                f'Пропущен из-за недопустимых символов: {f.name}'
-                            )
-                            continue
-                    else:
-                        base_name = raw_name
-
-                    new_name = f'{preserve_name_qualifiers(base_name, f.stem, raw_name)}{f.suffix}'
-                    new_path = f.with_name(new_name)
-                    renamed = _file_executor.rename(f, new_path, ctx, repo, interactor)
-                    if renamed.is_confirmed_change or renamed.is_model_change:
+                if combined:
+                    if result.path and result.path.name != f.name:
                         ctx.increment_stat('renamed_by_tags')
+                else:
+                    target = self._target(f, new_full_artist, ctx, interactor)
+                    if target and target.name != f.name:
+                        renamed = _file_executor.rename(
+                            f, target, ctx, repo, interactor
+                        )
+                        if renamed.is_confirmed_change or renamed.is_model_change:
+                            ctx.increment_stat('renamed_by_tags')
 
         ctx.increment_stat('artists_normalized_unique', len(unique_normalized))
         return ctx.present_paths(file_ids)
@@ -1286,6 +1400,27 @@ class ManualInputStage:
     @property
     def name(self) -> str:
         return 'Ручное заполнение отсутствующих тегов'
+
+    @staticmethod
+    def _target(
+        f: Path,
+        artist: str,
+        title: str,
+        ctx: SessionContext,
+        interactor: UserInteractor,
+    ) -> Path | None:
+        raw_name = f'{artist} - {title}'
+
+        if INVALID_FILENAME_CHARS.search(raw_name):
+            base_name = clean_filename_safely(raw_name, f.name, ctx, interactor)
+            if not base_name or base_name == 'SKIP':
+                interactor.display(f'  Переименование пропущено: {f.name}')
+                return None
+        else:
+            base_name = raw_name
+
+        new_name = f'{preserve_name_qualifiers(base_name, f.stem, raw_name)}{f.suffix}'
+        return f.with_name(new_name)
 
     def execute(
         self,
@@ -1348,27 +1483,25 @@ class ManualInputStage:
                 reason = current_metadata.error or 'метаданные изменились после выбора'
                 interactor.display_error(f'{f.name}: запись тегов пропущена: {reason}')
                 continue
-            result = _file_executor.write_tags(f, artist, title, ctx, repo, interactor)
+            combined = _file_executor.is_deep_v23(f, ctx)
+            if combined:
+                target = self._target(f, artist, title, ctx, interactor)
+                if target is None:
+                    continue
+                result = _file_executor.write_v23(
+                    f, target, artist, title, ctx, repo, interactor
+                )
+            else:
+                result = _file_executor.write_tags(
+                    f, artist, title, ctx, repo, interactor
+                )
             if not (result.is_confirmed_change or result.is_model_change):
                 continue
             ctx.increment_stat('manual_input')
-
-            raw_name = f'{artist} - {title}'
-
-            if INVALID_FILENAME_CHARS.search(raw_name):
-                base_name = clean_filename_safely(raw_name, f.name, ctx, interactor)
-                if not base_name or base_name == 'SKIP':
-                    interactor.display(f'  Переименование пропущено: {f.name}')
-                    continue
-            else:
-                base_name = raw_name
-
-            new_name = (
-                f'{preserve_name_qualifiers(base_name, f.stem, raw_name)}{f.suffix}'
-            )
-            new_path = f.with_name(new_name)
-            if new_path.name != f.name:
-                _file_executor.rename(f, new_path, ctx, repo, interactor)
+            if not combined:
+                target = self._target(f, artist, title, ctx, interactor)
+                if target and target.name != f.name:
+                    _file_executor.rename(f, target, ctx, repo, interactor)
 
         ctx._still_missing = ctx.missing_files.copy()  # type: ignore[attr-defined]
         return ctx.present_paths(file_ids)

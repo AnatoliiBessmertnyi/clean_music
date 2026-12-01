@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from mutagen.id3 import ID3
 
 from file_state import inspect_file
 from pipeline_utils import WSL_MODIFICATION_DISABLED
@@ -23,6 +24,58 @@ def snapshot(root: Path) -> dict[str, bytes | None]:
         path.relative_to(root).as_posix(): None if path.is_dir() else path.read_bytes()
         for path in root.rglob('*')
     }
+
+
+@windows
+def test_deep_normalizes_v23_artist_and_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'music'
+    root.mkdir()
+    source = root / 'Ic3peak - Song.mp3'
+    target = root / 'IC3PEAK - Song.mp3'
+    for name in ('First', 'Second'):
+        write_mp3(root / f'IC3PEAK - {name}.mp3', artist='IC3PEAK', title=name)
+    synthetic_audio(source, artist='Ic3peak', title='Song')
+    ID3(source).save(source, v2_version=3)
+    before = snapshot(root)
+    for dry_run in (True, False):
+        _, report = run_cli(
+            tmp_path, monkeypatch, ['deep', 'run', str(root), '1'], dry_run=dry_run
+        )
+        ops = report_operations(report)
+        assert any(
+            op.get('target') == str(target)
+            and op.get('result') == ('ПРЕДЛОЖЕНИЕ' if dry_run else 'успех')
+            for op in ops
+        )
+        if dry_run:
+            assert snapshot(root) == before
+        else:
+            assert target.name in [p.name for p in root.iterdir()]
+            assert TagRepository().get_tags(target).tags == AudioTags('IC3PEAK', 'Song')
+            assert ID3(target).version == (2, 3, 0)
+
+
+@windows
+def test_v23_declined_rename_preserves_original_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'music'
+    root.mkdir()
+    source = root / 'First; Second - Song.mp3'
+    synthetic_audio(source, artist='First; Second', title='Song')
+    ID3(source).save(source, v2_version=3)
+    original = source.read_bytes()
+    for dry_run in (True, False):
+        _, report = run_cli(
+            tmp_path, monkeypatch, ['deep', 'run', str(root), 'y', 'n'], dry_run=dry_run
+        )
+        assert 'исходные теги сохранены' in report
+        assert not any(
+            op.get('kind') in ('tags', 'rename') for op in report_operations(report)
+        )
+        assert source.read_bytes() == original
 
 
 @pytest.mark.parametrize('deep', [False, True], ids=['safe', 'deep'])
@@ -342,13 +395,17 @@ def report_operations(report: str) -> list[dict]:
 
 
 @windows
-def test_safe_rejects_truncation_after_dash_normalization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize('mode', ['safe', 'deep'])
+def test_rejects_truncation_after_name_normalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
 ) -> None:
     root = tmp_path / 'music'
     root.mkdir()
     files = [
-        ('In Flames — Drained', 'In Flame', 'Drained'),
+        ('In Flames  — Drained', 'In Flame', 'Drained'),
         ('U2 - With Or Without You', 'U2', 'With Or Without Yo'),
         (
             'Iron Maiden - The Thin Line Between Love and Hate',
@@ -359,21 +416,27 @@ def test_safe_rejects_truncation_after_dash_normalization(
     for name, artist, title in files:
         write_mp3(root / f'{name}.mp3', artist=artist, title=title)
     before = snapshot(root)
+    start = ['deep', 'run'] if mode == 'deep' else ['safe']
     for dry_run in (True, False):
         _, report = run_cli(
-            tmp_path, monkeypatch, ['safe', str(root), 'y'], dry_run=dry_run
+            tmp_path, monkeypatch, [*start, str(root), 'y'], dry_run=dry_run
         )
         blocks = [
             op for op in report_operations(report) if op.get('result') == 'блокировка'
         ]
-        assert {Path(op['path']).stem for op in blocks} == {
-            name.replace('—', '-') for name, _, _ in files
+        assert {(Path(op['path']).stem, Path(op['target']).stem) for op in blocks} == {
+            (name.replace('  —', ' -'), f'{artist} - {title}')
+            for name, artist, title in files
         }
-        assert 'потеря окончания' in capsys.readouterr().out
-        assert all(op['reason'] in report for op in blocks)
+        output = capsys.readouterr().out
+        for op in blocks:
+            assert op['kind'] == 'rename' and 'потеря окончания' in op['reason']
+            assert op['reason'] in output and op['reason'] in report
         for name, _, _ in files:
-            actual = name if dry_run else name.replace('—', '-')
+            actual = name if dry_run else name.replace('  —', ' -')
             assert (root / f'{actual}.mp3').read_bytes() == before[f'{name}.mp3']
+        if dry_run:
+            assert snapshot(root) == before
 
 
 @windows
