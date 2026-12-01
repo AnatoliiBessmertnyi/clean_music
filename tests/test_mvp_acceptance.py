@@ -136,7 +136,8 @@ def test_cli_collection_matrix(
     assert 'Байты различаются' in output
     assert f'Удалено дубликатов: {expected_delete}' in output
     assert f'Переименовано по тегам: {expected_rename}' in output
-    assert 'Записано тегов: 0' in output
+    tag_label = 'Запланировано записей тегов' if dry_run else 'Записано тегов'
+    assert f'{tag_label}: 0' in output
     assert 'Ручной ввод: 0' in output
     assert partial in output
     if windows_run:

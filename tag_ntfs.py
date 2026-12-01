@@ -1,11 +1,13 @@
 """Операции с защитой и идентичностью обычных файлов Windows/NTFS."""
 
 import ctypes as c
+import hashlib
 import os
+import shutil
 import stat
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from ctypes import wintypes as w
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +22,7 @@ _ALLOWED = (
 )
 _SECURITY = 7  # OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
 _INVALID_HANDLE = c.c_void_p(-1).value
+_ZONE_STREAM = ':Zone.Identifier:$DATA'
 
 
 def _api(dll: str, name: str, result: Any, *args: Any) -> Any:
@@ -118,7 +121,7 @@ def _close(handle: int) -> None:
     _kernel('CloseHandle', w.BOOL, w.HANDLE)(handle)
 
 
-def require_no_ads(handle: int, reason: str) -> None:
+def _named_streams(handle: int) -> list[str]:
     get = _kernel(
         'GetFileInformationByHandleEx', w.BOOL, w.HANDLE, c.c_int, c.c_void_p, w.DWORD
     )
@@ -126,18 +129,39 @@ def require_no_ads(handle: int, reason: str) -> None:
     while length <= 1024 * 1024:
         buffer = c.create_string_buffer(length)
         if get(handle, 7, buffer, length):  # FileStreamInfo
-            offset = int.from_bytes(buffer.raw[:4], 'little')
-            name_length = int.from_bytes(buffer.raw[4:8], 'little')
-            if offset or buffer.raw[24 : 24 + name_length] != '::$DATA'.encode(
-                'utf-16-le'
-            ):
-                raise OSError(f'обнаружен именованный поток NTFS: {reason}')
-            return
+            data = buffer.raw
+            offset = 0
+            streams = []
+            while True:
+                next_offset = int.from_bytes(data[offset : offset + 4], 'little')
+                name_length = int.from_bytes(data[offset + 4 : offset + 8], 'little')
+                end = offset + 24 + name_length
+                if not name_length or name_length % 2 or end > len(data):
+                    raise OSError('неполный список потоков NTFS')
+                name = data[offset + 24 : end].decode('utf-16-le', 'replace')
+                if name != '::$DATA':
+                    streams.append(name)
+                if not next_offset:
+                    break
+                if offset + next_offset < end or offset + next_offset >= len(data):
+                    raise OSError('неполный список потоков NTFS')
+                offset += next_offset
+            return streams
         error = _last_error()
         if error not in (122, 234):
             raise _win_error(error)
         length *= 2
     raise OSError('не удалось перечислить потоки NTFS')
+
+
+def require_no_ads(handle: int, reason: str, *, allow_zone: bool = False) -> bool:
+    streams = _named_streams(handle)
+    if allow_zone and len(streams) == 1 and streams[0].lower() == _ZONE_STREAM.lower():
+        return True
+    if streams:
+        names = ', '.join(repr(name) for name in streams)
+        raise OSError(f'обнаружен именованный поток NTFS ({names}): {reason}')
+    return False
 
 
 @dataclass(frozen=True)
@@ -146,6 +170,7 @@ class Attributes:
     flags: int
     created: int
     modified: int
+    zone: str | None = None
 
 
 def _attributes(
@@ -246,8 +271,58 @@ def guarded_directory(path: Path) -> Iterator[int]:
         yield handle
 
 
-def read_attributes(handle: int, stream: BinaryIO) -> Attributes:
-    return _attributes(handle, os.fstat(stream.fileno()))
+def read_attributes(
+    handle: int, stream: BinaryIO, *, zone_path: Path | None = None
+) -> Attributes:
+    info = os.fstat(stream.fileno())
+    if zone_path is None:
+        return _attributes(handle, info)
+    zone = None
+    if require_no_ads(handle, 'запись тегов отклонена', allow_zone=True):
+        digest = hashlib.sha256()
+        with _open_zone(zone_path) as ads:
+            for block in iter(lambda: ads.read(1024 * 1024), b''):
+                digest.update(block)
+        zone = digest.hexdigest()
+    attrs = _attributes(handle, info, empty=True)
+    return Attributes(attrs.security, attrs.flags, attrs.created, attrs.modified, zone)
+
+
+@contextmanager
+def _open_zone(path: Path, *, create: bool = False) -> Iterator[BinaryIO]:
+    if sys.platform != 'win32':
+        raise OSError('требуется локальный NTFS в Windows')
+    import msvcrt
+
+    # Другой дескриптор уже защищает основной поток, иногда с правом DELETE.
+    handle = _open(
+        Path(f'{path}{_ZONE_STREAM}'),
+        0x40000000 if create else 0x80000000,
+        7 if create else 5,
+        1 if create else 3,
+    )
+    try:
+        fd = msvcrt.open_osfhandle(
+            handle, (os.O_WRONLY if create else os.O_RDONLY) | os.O_BINARY
+        )
+    except OSError:
+        _close(handle)
+        raise
+    with os.fdopen(fd, 'wb' if create else 'rb') as ads:
+        yield ads
+
+
+def copy_zone_identifier(source: Path, work: Path) -> None:
+    with _open_zone(source) as origin, _open_zone(work, create=True) as copy:
+        shutil.copyfileobj(origin, copy, length=1024 * 1024)
+        copy.flush()
+        os.fsync(copy.fileno())
+
+
+def guard_zone_identifier(
+    path: Path, expected: str | None
+) -> AbstractContextManager[BinaryIO | None]:
+    return _open_zone(path) if expected is not None else nullcontext()
 
 
 class _SecurityAttributes(c.Structure):
@@ -298,7 +373,6 @@ def copy_protected(
     if sys.platform != 'win32':
         raise OSError('требуется локальный NTFS в Windows')
     import msvcrt
-    import shutil
 
     descriptor = c.c_void_p()
     convert = _api(

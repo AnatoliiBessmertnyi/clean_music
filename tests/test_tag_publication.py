@@ -16,7 +16,7 @@ import pytest
 from mutagen.id3 import ID3, TALB
 
 import tag_publication
-from audio_verification import find_ffprobe
+from audio_verification import container_signature, find_ffprobe
 from context import SessionContext
 from file_operations import FileExecutor
 from file_state import OperationStatus, inspect_file
@@ -71,7 +71,12 @@ def synthetic_audio(
         'occupied',
         'late_conflict',
         'ads',
+        'zone',
+        'zone_write_error',
+        'zone_extra',
         'v1',
+        'v1_only',
+        'v1_write_error',
         'audio_changed',
         'metadata_changed',
         'safe',
@@ -90,11 +95,23 @@ def test_deep_v23_transaction(
     tags.save(source, v2_version=3)
     if scenario == 'occupied':
         target.write_bytes(b'foreign')
-    if scenario == 'v1':
+    if scenario == 'v1_only':
+        ID3(source).delete(source)
+    if scenario.startswith('v1'):
         with source.open('ab') as stream:
-            stream.write(b'TAG' + bytes(125))
-    if scenario == 'ads':
-        Path(str(source) + ':extra').write_bytes(b'stream')
+            stream.write(b'TAG' + b'Old'.ljust(30, b'\0') + b'Artist'.ljust(30, b'\0'))
+            stream.write(b'Legacy album'.ljust(30, b'\0') + bytes(34) + b'\xff')
+    stream_name = (
+        'extra'
+        if scenario == 'ads'
+        else 'Zone.Identifier'
+        if scenario.startswith('zone')
+        else None
+    )
+    if stream_name:
+        Path(f'{source}:{stream_name}').write_bytes(b'stream')
+    if scenario == 'zone_extra':
+        Path(f'{source}:extra').write_bytes(b'other stream')
     if scenario == 'late_conflict':
         move = tag_publication.move_open_file
 
@@ -104,6 +121,13 @@ def test_deep_v23_transaction(
                 target.write_bytes(b'foreign')
 
         monkeypatch.setattr(tag_publication, 'move_open_file', conflict)
+    if scenario in ('v1_write_error', 'zone_write_error'):
+
+        def fail_write(stream: BinaryIO, artist: str | None, title: str | None) -> None:
+            write_text(stream, artist, title)
+            raise OSError('искусственный отказ после записи копии')
+
+        monkeypatch.setattr(tag_publication, 'write_text', fail_write)
     if scenario in ('audio_changed', 'metadata_changed'):
 
         def altered_copy(
@@ -139,20 +163,42 @@ def test_deep_v23_transaction(
             result = FileExecutor().write_v23(
                 source, target, artist, title, ctx, TagRepository(), Interactor()
             )
-        assert not store.records()
-    if scenario in ('case', 'rename'):
+        assert not store.records(), result.reason
+    if scenario in ('case', 'rename', 'v1', 'v1_only', 'zone'):
         assert result.is_confirmed_change, result.reason
         assert [p.name for p in tmp_path.glob('*.mp3')] == [target.name]
         assert ID3(target).version == (2, 3, 0)
         assert TagRepository().get_tags(target).tags == AudioTags(artist, title)
-        assert ID3(target)['TALB'].text == ['Keep']
+        assert ID3(target)['TALB'].text == [
+            'Legacy album' if scenario == 'v1_only' else 'Keep'
+        ]
+        if stream_name:
+            assert Path(f'{target}:{stream_name}').read_bytes() == b'stream'
+        if scenario.startswith('v1'):
+            trailer = target.read_bytes()[-128:]
+            assert trailer == b'TAG' + b'New'.ljust(30, b'\0') + original[-95:]
+            before_repeat = target.read_bytes()
+            with store.session():
+                result = FileExecutor().write_tags(
+                    target, artist, title, ctx, TagRepository(), Interactor()
+                )
+            assert result.status is OperationStatus.NOOP
+            assert target.read_bytes() == before_repeat
+            assert ctx.get_stat('tags_written') == 1
     else:
         assert result.status is OperationStatus.ERROR
         assert source.read_bytes() == original
+        if scenario in ('v1_write_error', 'zone_write_error'):
+            assert 'искусственный отказ' in result.reason
+            assert not target.exists()
         if scenario in ('occupied', 'late_conflict'):
             assert target.read_bytes() == b'foreign'
-        if scenario == 'ads':
-            assert Path(str(source) + ':extra').read_bytes() == b'stream'
+        if stream_name:
+            assert Path(f'{source}:{stream_name}').read_bytes() == b'stream'
+        if scenario in ('ads', 'zone_extra'):
+            assert 'extra' in result.reason
+        if scenario == 'zone_extra':
+            assert Path(f'{source}:extra').read_bytes() == b'other stream'
 
 
 def test_v23_preserves_opaque_frames_and_mpeg_bytes() -> None:
@@ -186,12 +232,62 @@ def test_v23_preserves_opaque_frames_and_mpeg_bytes() -> None:
     assert stream.getvalue().endswith(audio)
 
 
+def test_v23_reports_id_of_flagged_frame_without_editing() -> None:
+    frame = b'XABC\0\0\0\x01\0\x20\x01'
+    original = b'ID3\x03\x00\x00\0\0\0' + bytes([len(frame)]) + frame
+    stream = io.BytesIO(original)
+    with pytest.raises(OSError, match='ID3v2.3.*XABC'):
+        write_text(stream, 'Artist', None)
+    assert stream.getvalue() == original
+
+
+@pytest.mark.parametrize('has_v23', [False, True])
+def test_v23_updates_v1_without_changing_mpeg(tmp_path: Path, has_v23: bool) -> None:
+    source = write_mp3(tmp_path / 'track.mp3')
+    audio = source.read_bytes()
+    if has_v23:
+        tags = ID3()
+        tags.add(TALB(encoding=1, text='Keep'))
+        tags.save(source, v2_version=3)
+    trailer = b'TAG' + b'Old'.ljust(30, b'\0') + bytes(94) + b'\xff'
+    with source.open('ab') as stream:
+        stream.write(trailer)
+    signature = container_signature(source, id3v23=True)
+    with source.open('r+b') as stream:
+        write_text(stream, None, 'Café')
+    actual = source.read_bytes()
+    assert actual.endswith(audio + b'TAG' + b'Caf\xe9'.ljust(30, b'\0') + trailer[33:])
+    assert ID3(source, load_v1=False).version == (2, 3, 0)
+    assert ID3(source, load_v1=False)['TIT2'].text == ['Café']
+    assert container_signature(source, id3v23=True) == signature
+    with source.open('r+b') as stream, pytest.raises(OSError, match='ID3v1'):
+        write_text(stream, None, 'Название')
+    assert source.read_bytes() == actual
+
+
 @windows
-def test_write_then_rename(tmp_path: Path) -> None:
+def test_rename_keeps_zone_identifier(tmp_path: Path) -> None:
+    source = write_mp3(tmp_path / 'Old.mp3')
+    target = tmp_path / 'New.mp3'
+    zone = b'[ZoneTransfer]\r\nZoneId=3\r\n'
+    Path(f'{source}:Zone.Identifier').write_bytes(zone)
+    ctx = SessionContext(False, False, target_dir=tmp_path, deep=True)
+    ctx.registry.register(source, identity=inspect_file(source))
+    result = FileExecutor().rename(source, target, ctx, TagRepository(), Interactor())
+    assert result.is_confirmed_change, result.reason
+    assert not source.exists()
+    assert Path(f'{target}:Zone.Identifier').read_bytes() == zone
+
+
+@windows
+@pytest.mark.parametrize('with_zone', [False, True])
+def test_write_then_rename(tmp_path: Path, with_zone: bool) -> None:
     path = tmp_path / 'Old.mp3'
     synthetic_audio(path)
+    if with_zone:
+        Path(f'{path}:Zone.Identifier').write_bytes(b'zone')
     original = inspect_file(path)
-    ctx = SessionContext(False, False, target_dir=tmp_path)
+    ctx = SessionContext(False, False, target_dir=tmp_path, deep=with_zone)
     record = ctx.registry.register(path, identity=original)
     repo = TagRepository()
     assert repo.get_tags(path).tags == AudioTags('Artist', 'Old')
@@ -212,6 +308,9 @@ def test_write_then_rename(tmp_path: Path) -> None:
         renamed = executor.rename(path, target, ctx, repo, ui)
         assert renamed.status is OperationStatus.SUCCESS, ui.messages
         assert ctx.registry.id_for(target) == record.id
+        if with_zone:
+            assert ID3(target).version == (2, 4, 0)
+            assert Path(f'{target}:Zone.Identifier').read_bytes() == b'zone'
 
 
 @windows
@@ -434,14 +533,20 @@ def stop_worker(root: Path, point: str) -> None:
 
 
 @windows
+@pytest.mark.parametrize('with_zone', [False, True])
 @pytest.mark.parametrize(
     'point', ['ready', 'publishing', 'between', 'published', 'confirmed', 'cleaned']
 )
-def test_v23_restart_recovers_tags_and_name(tmp_path: Path, point: str) -> None:
+def test_v23_restart_recovers_tags_and_name(
+    tmp_path: Path, point: str, with_zone: bool
+) -> None:
     source = tmp_path / 'Track.mp3'
     final = tmp_path / 'Artist - New.mp3'
     synthetic_audio(source)
     ID3(source).save(source, v2_version=3)
+    zone = b'[ZoneTransfer]\r\nZoneId=3\r\n'
+    if with_zone:
+        Path(f'{source}:Zone.Identifier').write_bytes(zone)
     original = source.read_bytes()
     run_stopped_worker(tmp_path, 'v23-' + point)
     for _ in range(2):
@@ -453,9 +558,34 @@ def test_v23_restart_recovers_tags_and_name(tmp_path: Path, point: str) -> None:
             assert not source.exists()
             assert ID3(final).version == (2, 3, 0)
             assert TagRepository().get_tags(final).tags == AudioTags('Artist', 'New')
+            path = final
         else:
             assert not final.exists()
             assert source.read_bytes() == original
+            path = source
+        if with_zone:
+            assert Path(f'{path}:Zone.Identifier').read_bytes() == zone
+
+
+@windows
+def test_recovery_keeps_original_if_published_zone_changed(tmp_path: Path) -> None:
+    source = tmp_path / 'Track.mp3'
+    final = tmp_path / 'Artist - New.mp3'
+    synthetic_audio(source)
+    ID3(source).save(source, v2_version=3)
+    Path(f'{source}:Zone.Identifier').write_bytes(b'original zone')
+    original = source.read_bytes()
+    run_stopped_worker(tmp_path, 'v23-published')
+    Path(f'{final}:Zone.Identifier').write_bytes(b'changed zone')
+    store = RecoveryStore(tmp_path)
+    ctx = SessionContext(False, False)
+    with store.session():
+        recover_renames(store, ctx, Interactor())
+        assert store.records()
+    [saved] = store.directory.glob('*.original')
+    assert saved.read_bytes() == original
+    assert Path(f'{saved}:Zone.Identifier').read_bytes() == b'original zone'
+    assert Path(f'{final}:Zone.Identifier').read_bytes() == b'changed zone'
 
 
 @windows

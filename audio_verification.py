@@ -201,7 +201,9 @@ def _mp3(stream: BinaryIO, size: int, *, id3v23: bool = False) -> str:
         start = 10 + size_without_header
     stream.seek(size - 128 if size >= 128 else 0)
     if size >= 128 and stream.read(3) == b'TAG':
-        raise OSError('сосуществующий ID3v1 не поддерживается при записи')
+        if not id3v23:
+            raise OSError('сосуществующий ID3v1 не поддерживается при записи')
+        size -= 128
     if start >= size:
         raise OSError('нет MPEG-кадров')
     stream.seek(start)

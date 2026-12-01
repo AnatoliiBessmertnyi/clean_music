@@ -846,7 +846,6 @@ class TagRenamingStage:
                                 )
                             ):
                                 ctx.log_debug(f'Теги обновлены из имени: {f.name}')
-                                ctx.increment_stat('tags_written')
                 else:
                     interactor.display(f'  Группа {cat_key} пропущена.')
 
@@ -917,7 +916,6 @@ class TagRenamingStage:
                             )
                         ):
                             ctx.log_debug(f'Теги обновлены из имени: {f.name}')
-                            ctx.increment_stat('tags_written')
                     else:
                         interactor.display(f'      Пропущен: {f.name}')
 
@@ -1204,7 +1202,6 @@ class TagWritingStage:
             if not (result.is_confirmed_change or result.is_model_change):
                 continue
             written_count += 1
-            ctx.increment_stat('tags_written')
             if new_filename != f.name:
                 if combined:
                     ctx.increment_stat('renamed_by_tags')
