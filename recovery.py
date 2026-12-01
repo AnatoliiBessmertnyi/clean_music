@@ -256,9 +256,7 @@ def recover_renames(
             message = f'Восстановление {record}: {exc}'
             interactor.display_error(message)
             names = (
-                (intent.source,)
-                if isinstance(intent, TagIntent)
-                else (intent.source, intent.target)
+                (intent.source, intent.target) if intent.target else (intent.source,)
             )
             for name in names:
                 ctx.block_path(store.root / name, message)

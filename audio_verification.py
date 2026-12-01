@@ -77,12 +77,14 @@ def find_ffprobe() -> str:
     )
 
 
-def audio_signature(command: str, path: Path) -> tuple[str, str]:
+def audio_signature(
+    command: str, path: Path, *, id3v23: bool = False
+) -> tuple[str, str]:
     """Хранит только отпечатки между двумя вызовами проверки."""
     suffix = path.suffix.lower()
     if suffix not in _FORMATS:
         raise OSError('неподдерживаемый профиль контейнера')
-    container = container_signature(path)
+    container = container_signature(path, id3v23=id3v23)
     with tempfile.TemporaryFile() as output:
         result = subprocess.run(
             [
@@ -183,11 +185,15 @@ def _hash_region(stream: BinaryIO, count: int) -> str:
     return digest.hexdigest()
 
 
-def _mp3(stream: BinaryIO, size: int) -> str:
+def _mp3(stream: BinaryIO, size: int, *, id3v23: bool = False) -> str:
     header = _read(stream, 10)
     start = 0
     if header.startswith(b'ID3'):
-        if header[3] != 4 or header[5] or any(n > 127 for n in header[6:]):
+        if (
+            header[3] != (3 if id3v23 else 4)
+            or header[5]
+            or any(n > 127 for n in header[6:])
+        ):
             raise OSError('неподдерживаемый заголовок ID3')
         size_without_header = 0
         for n in header[6:]:
@@ -234,14 +240,14 @@ def _flac(stream: BinaryIO, size: int) -> str:
     return digest.hexdigest()
 
 
-def container_signature(path: Path) -> str:
+def container_signature(path: Path, *, id3v23: bool = False) -> str:
     """Учитывает данные, которые демультиплексор может скрывать."""
     with path.open('rb') as stream:
         size = stream.seek(0, 2)
         stream.seek(0)
         match path.suffix.lower():
             case '.mp3':
-                return _mp3(stream, size)
+                return _mp3(stream, size, id3v23=id3v23)
             case '.flac':
                 return _flac(stream, size)
             case '.mp4' | '.m4a':

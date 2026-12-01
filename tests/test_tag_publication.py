@@ -1,6 +1,7 @@
 """Публикация на Windows/NTFS через штатный файловый исполнитель."""
 
 import errno
+import io
 import os
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ from audio_verification import find_ffprobe
 from context import SessionContext
 from file_operations import FileExecutor
 from file_state import OperationStatus, inspect_file
+from id3v23 import preserved_frames, write_text
 from recovery import recover_renames
 from recovery_store import DIRECTORY_NAME, RecoveryStore
 from tag_repository import AudioTags, TagRepository
@@ -58,6 +60,130 @@ def synthetic_audio(
         ],
         check=True,
     )
+
+
+@windows
+@pytest.mark.parametrize(
+    'scenario',
+    [
+        'case',
+        'rename',
+        'occupied',
+        'late_conflict',
+        'ads',
+        'v1',
+        'audio_changed',
+        'metadata_changed',
+        'safe',
+    ],
+)
+def test_deep_v23_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    source = tmp_path / 'Artist - Old.mp3'
+    target = tmp_path / (
+        'ARTIST - Old.mp3' if scenario == 'case' else 'Artist - New.mp3'
+    )
+    synthetic_audio(source)
+    tags = ID3(source)
+    tags.add(TALB(encoding=1, text='Keep'))
+    tags.save(source, v2_version=3)
+    if scenario == 'occupied':
+        target.write_bytes(b'foreign')
+    if scenario == 'v1':
+        with source.open('ab') as stream:
+            stream.write(b'TAG' + bytes(125))
+    if scenario == 'ads':
+        Path(str(source) + ':extra').write_bytes(b'stream')
+    if scenario == 'late_conflict':
+        move = tag_publication.move_open_file
+
+        def conflict(handle: int, path: Path) -> None:
+            move(handle, path)
+            if path.suffix == '.original':
+                target.write_bytes(b'foreign')
+
+        monkeypatch.setattr(tag_publication, 'move_open_file', conflict)
+    if scenario in ('audio_changed', 'metadata_changed'):
+
+        def altered_copy(
+            stream: BinaryIO, artist: str | None, title: str | None
+        ) -> None:
+            write_text(stream, artist, title)
+            if scenario == 'audio_changed':
+                stream.seek(-1, os.SEEK_END)
+                previous = stream.read(1)
+                stream.seek(-1, os.SEEK_END)
+                stream.write(bytes([previous[0] ^ 1]))
+            else:
+                stream.seek(0)
+                tags = ID3(stream)
+                tags.add(TALB(encoding=1, text='Changed'))
+                stream.seek(0)
+                tags.save(stream, v2_version=3)
+
+        monkeypatch.setattr(tag_publication, 'write_text', altered_copy)
+    original = source.read_bytes()
+    store = RecoveryStore(tmp_path)
+    ctx = SessionContext(
+        False, False, target_dir=tmp_path, recovery=store, deep=scenario != 'safe'
+    )
+    ctx.registry.register(source, identity=inspect_file(source))
+    artist, title = ('ARTIST', 'Old') if scenario == 'case' else ('Artist', 'New')
+    with store.session():
+        if scenario == 'safe':
+            result = FileExecutor().write_tags(
+                source, artist, title, ctx, TagRepository(), Interactor()
+            )
+        else:
+            result = FileExecutor().write_v23(
+                source, target, artist, title, ctx, TagRepository(), Interactor()
+            )
+        assert not store.records()
+    if scenario in ('case', 'rename'):
+        assert result.is_confirmed_change, result.reason
+        assert [p.name for p in tmp_path.glob('*.mp3')] == [target.name]
+        assert ID3(target).version == (2, 3, 0)
+        assert TagRepository().get_tags(target).tags == AudioTags(artist, title)
+        assert ID3(target)['TALB'].text == ['Keep']
+    else:
+        assert result.status is OperationStatus.ERROR
+        assert source.read_bytes() == original
+        if scenario in ('occupied', 'late_conflict'):
+            assert target.read_bytes() == b'foreign'
+        if scenario == 'ads':
+            assert Path(str(source) + ':extra').read_bytes() == b'stream'
+
+
+def test_v23_preserves_opaque_frames_and_mpeg_bytes() -> None:
+    def frame(name: bytes, payload: bytes) -> bytes:
+        return name + len(payload).to_bytes(4, 'big') + bytes(2) + payload
+
+    kept = [
+        frame(name, value)
+        for name, value in (
+            (b'APIC', b'cover1'),
+            (b'APIC', b'cover2'),
+            (b'USLT', b'lyrics'),
+            (b'COMM', b'comment'),
+            (b'TXXX', b'REPLAYGAIN_TRACK_GAIN'),
+            (b'XABC', b'unknown'),
+            (b'TIT2', b'\x00Old title'),
+        )
+    ]
+    body = b''.join(kept + [frame(b'TPE1', b'\x00A')])
+    audio = bytes(range(256)) * 9000
+    stream = io.BytesIO(
+        b'ID3\x03\x00\x00'
+        + bytes((0, 0, len(body) >> 7, len(body) & 127))
+        + body
+        + audio
+    )
+    before = preserved_frames(stream, 'Новый', None)
+    write_text(stream, 'Новый', None)
+    assert preserved_frames(stream, 'Новый', None) == before
+    assert stream.getvalue()[10:].startswith(b''.join(kept))
+    assert stream.getvalue().endswith(audio)
 
 
 @windows
@@ -256,6 +382,9 @@ def test_recovery_at_work_id_registration(tmp_path: Path, registered: bool) -> N
 
 def stop_worker(root: Path, point: str) -> None:
     source = root / 'Track.mp3'
+    v23 = point.startswith('v23-')
+    point = point.removeprefix('v23-')
+    final = root / 'Artist - New.mp3' if v23 else source
     store = RecoveryStore(root)
     move = tag_publication.move_open_file
     delete = tag_publication.delete_open_file
@@ -275,7 +404,7 @@ def stop_worker(root: Path, point: str) -> None:
 
     def rename(handle: int, target: Path) -> None:
         move(handle, target)
-        if (target == source and point == 'published') or (
+        if (target == final and point == 'published') or (
             target.suffix == '.original' and point in ('between', 'conflict')
         ):
             os._exit(23)
@@ -299,7 +428,34 @@ def stop_worker(root: Path, point: str) -> None:
             find_ffprobe(),
             None,
             'New',
+            target=final if v23 else None,
+            expected_tags=AudioTags('Artist', 'Old') if v23 else None,
         )
+
+
+@windows
+@pytest.mark.parametrize(
+    'point', ['ready', 'publishing', 'between', 'published', 'confirmed', 'cleaned']
+)
+def test_v23_restart_recovers_tags_and_name(tmp_path: Path, point: str) -> None:
+    source = tmp_path / 'Track.mp3'
+    final = tmp_path / 'Artist - New.mp3'
+    synthetic_audio(source)
+    ID3(source).save(source, v2_version=3)
+    original = source.read_bytes()
+    run_stopped_worker(tmp_path, 'v23-' + point)
+    for _ in range(2):
+        store = RecoveryStore(tmp_path)
+        with store.session():
+            recover_renames(store, SessionContext(False, False), Interactor())
+            assert not store.records()
+        if point in ('published', 'confirmed', 'cleaned'):
+            assert not source.exists()
+            assert ID3(final).version == (2, 3, 0)
+            assert TagRepository().get_tags(final).tags == AudioTags('Artist', 'New')
+        else:
+            assert not final.exists()
+            assert source.read_bytes() == original
 
 
 @windows

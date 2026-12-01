@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from audio_verification import audio_signature
 from file_state import FileIdentity, inspect_file
+from id3v23 import preserved_frames, write_text
 from publication_recovery import (
     ObservedFile,
     PublicationDecision,
@@ -26,7 +27,7 @@ from tag_ntfs import (
     read_attributes,
     restore_attributes,
 )
-from tag_repository import TagRepository
+from tag_repository import AudioTags, TagRepository
 
 
 def _fingerprint(stream: BinaryIO) -> Fingerprint:
@@ -66,13 +67,14 @@ class TagIntent:
     phase: PublicationPhase = PublicationPhase.COPYING
     work_id: FileIdentity | None = None
     ready: Fingerprint | None = None
+    target: str | None = None
 
     @classmethod
     def decode(
         cls, store: RecoveryStore, record: Path, data: dict[str, object]
     ) -> 'TagIntent':
         if (
-            data.get('version') != 1
+            data.get('version') not in (1, 2)
             or data.get('kind') != 'tags'
             or data.get('operation') != record.stem
             or (os.name == 'nt' and data.get('root') != list(store.root_id))
@@ -83,6 +85,14 @@ class TagIntent:
         except KeyError as exc:
             raise ValueError('неизвестная фаза записи тегов') from exc
         source = _valid_name(data.get('source'))
+        target = None
+        if data.get('version') == 2:
+            target = _valid_name(data.get('target'))
+            if (
+                Path(source).suffix.lower() != '.mp3'
+                or Path(target).suffix.lower() != '.mp3'
+            ):
+                raise ValueError('неверный формат конечного имени ID3v2.3')
         original = Fingerprint.decode(data.get('original'))
         attributes = _attributes(data.get('attributes'))
         raw_id = data.get('work_id')
@@ -111,7 +121,7 @@ class TagIntent:
             and ready is None
         ):
             raise ValueError('отсутствует отпечаток готовой копии')
-        return cls(source, original, attributes, phase, work_id, ready)
+        return cls(source, original, attributes, phase, work_id, ready, target)
 
     def write(
         self, store: RecoveryStore, record: Path, *, initial: bool = False
@@ -119,7 +129,8 @@ class TagIntent:
         store.write(
             record,
             {
-                'version': 1,
+                'version': 2 if self.target is not None else 1,
+                'target': self.target,
                 'kind': 'tags',
                 'operation': record.stem,
                 'root': list(store.root_id),
@@ -201,6 +212,23 @@ def settle_tags(
     observed_work = intent.observe(work, work=True, diagnostic=diagnostic)
     observed_source = intent.observe(source, diagnostic=diagnostic)
     observed_saved = intent.observe(saved, diagnostic=diagnostic)
+    published_path = source
+    if intent.target is not None and intent.target != intent.source:
+        target = store.root / intent.target
+        names = {entry.name for entry in store.root.iterdir()}
+        if source.name not in names and source == target and target.name in names:
+            observed_source = ObservedFile.ABSENT
+        if (
+            target.name in names
+            and intent.observe(target, diagnostic=diagnostic)
+            is ObservedFile.VERIFIED_COPY
+        ):
+            if observed_source is not ObservedFile.ABSENT:
+                raise OSError('исходное имя занято после публикации; требуется сверка')
+            observed_source = ObservedFile.VERIFIED_COPY
+            published_path = target
+        elif observed_source is ObservedFile.VERIFIED_COPY:
+            raise OSError('рабочая копия обнаружена под неожиданным именем')
     decision = reconcile_publication(
         intent.phase, observed_source, observed_work, observed_saved
     )
@@ -252,7 +280,7 @@ def settle_tags(
         ready = intent.ready
         assert ready is not None
         expected = intent.expected(ready)
-        with guarded_file(source) as (published, result):
+        with guarded_file(published_path) as (published, result):
             _verify(published, result, ready, expected)
             with guarded_file(saved, delete=True) as (handle, stream):
                 _verify(handle, stream, intent.original, intent.attributes)
@@ -276,6 +304,15 @@ class PublicationError(OSError):
         self.confirmed = confirmed
 
 
+def validate_v23_target(source: Path, target: Path) -> None:
+    try:
+        _valid_name(target.name)
+    except ValueError as exc:
+        raise OSError('недопустимое конечное имя ID3v2.3') from exc
+    if target.parent != source.parent or target.suffix.lower() != '.mp3':
+        raise OSError('недопустимое конечное имя ID3v2.3')
+
+
 def _publish_tags(
     store: RecoveryStore,
     source: Path,
@@ -285,13 +322,30 @@ def _publish_tags(
     artist: str | None,
     title: str | None,
     record: Path,
+    target: Path | None = None,
+    expected_tags: AudioTags | None = None,
 ) -> FileIdentity:
     store.check()
     with guarded_file(source) as (handle, stream):
         original = _fingerprint(stream)
         if (original.volume, original.file_id) != identity:
             raise OSError('оригинал подменён')
-        intent = TagIntent(source.name, original, read_attributes(handle, stream))
+        intent = TagIntent(
+            source.name,
+            original,
+            read_attributes(handle, stream),
+            target=target.name if target else None,
+        )
+        if target is not None:
+            if (
+                expected_tags is None
+                or repo.read_open_tags(source, stream).tags != expected_tags
+            ):
+                raise OSError('теги изменились после выбора')
+            validate_v23_target(source, target)
+            if target != source and os.path.lexists(target):
+                raise OSError('конфликт конечного имени; теги сохранены')
+            frames = preserved_frames(stream, artist, title)
         _, work, saved = intent.paths(store, record)
         intent.write(store, record, initial=True)
 
@@ -304,7 +358,11 @@ def _publish_tags(
             intent = next_intent
 
         copy_protected(stream, work, intent.attributes, register)
-        audio = audio_signature(command, source)
+        audio = (
+            audio_signature(command, source, id3v23=True)
+            if target
+            else audio_signature(command, source)
+        )
         tags = repo.tag_snapshot(source, artist, title)
         with guarded_file(work, write=True) as (work_handle, work_stream):
             before = _fingerprint(work_stream)
@@ -313,7 +371,10 @@ def _publish_tags(
                 before.file_id,
             ) != intent.work_id or before.sha256 != original.sha256:
                 raise OSError('содержимое или идентичность рабочей копии отличается')
-            repo.save_work_tags(work, work_stream, artist, title)
+            if target is None:
+                repo.save_work_tags(work, work_stream, artist, title)
+            else:
+                write_text(work_stream, artist, title)
             work_stream.flush()
             os.fsync(work_stream.fileno())
             restore_attributes(work_handle, intent.attributes)
@@ -323,7 +384,17 @@ def _publish_tags(
                 raise OSError('рабочая копия подменена')
             if repo.tag_snapshot(work, artist, title, result=True) != tags:
                 raise OSError('проверка целевых и сохраняемых тегов не пройдена')
-            if audio_signature(command, work) != audio:
+            if (
+                target is not None
+                and preserved_frames(work_stream, artist, title) != frames
+            ):
+                raise OSError('посторонние фреймы ID3v2.3 изменились')
+            result_audio = (
+                audio_signature(command, work, id3v23=True)
+                if target
+                else audio_signature(command, work)
+            )
+            if result_audio != audio:
                 raise OSError('аудиоданные рабочей копии изменились')
             _verify(work_handle, work_stream, ready, intent.expected(ready))
             intent = replace(intent, phase=PublicationPhase.READY, ready=ready)
@@ -334,20 +405,24 @@ def _publish_tags(
     ):
         _verify(original_handle, original_stream, original, intent.attributes)
         _verify(work_handle, work_stream, ready, intent.expected(ready))
+        if target is not None and target != source and os.path.lexists(target):
+            raise OSError('конечное имя занято перед публикацией')
         intent = replace(intent, phase=PublicationPhase.PUBLISHING)
         intent.write(store, record)
         store.check()
         move_open_file(original_handle, saved)
         store.check()
-        move_open_file(work_handle, source)
+        move_open_file(work_handle, target or source)
     try:
-        settle_tags(store, record, intent)
+        published = settle_tags(store, record, intent)
     except OSError as exc:
         saved_intent = TagIntent.decode(store, record, store.read(record))
         confirmed = (
             intent.work_id if saved_intent.phase is PublicationPhase.CONFIRMED else None
         )
         raise PublicationError(str(exc), confirmed) from exc
+    if not published:
+        raise OSError('публикация отменена при сверке')
     assert intent.work_id is not None
     return intent.work_id
 
@@ -360,13 +435,25 @@ def publish_tags(
     command: str,
     artist: str | None,
     title: str | None,
+    *,
+    target: Path | None = None,
+    expected_tags: AudioTags | None = None,
 ) -> FileIdentity:
     if source.parent != store.root:
         raise OSError('путь находится за пределами каталога восстановления')
     record = store.directory / f'{uuid4().hex}.json'
     try:
         return _publish_tags(
-            store, source, identity, repo, command, artist, title, record
+            store,
+            source,
+            identity,
+            repo,
+            command,
+            artist,
+            title,
+            record,
+            target,
+            expected_tags,
         )
     except PublicationError:
         raise

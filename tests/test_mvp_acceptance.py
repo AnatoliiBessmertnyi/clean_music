@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from mutagen.id3 import ID3
 
 from file_state import inspect_file
 from pipeline_utils import WSL_MODIFICATION_DISABLED
@@ -23,6 +24,58 @@ def snapshot(root: Path) -> dict[str, bytes | None]:
         path.relative_to(root).as_posix(): None if path.is_dir() else path.read_bytes()
         for path in root.rglob('*')
     }
+
+
+@windows
+def test_deep_normalizes_v23_artist_and_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'music'
+    root.mkdir()
+    source = root / 'Ic3peak - Song.mp3'
+    target = root / 'IC3PEAK - Song.mp3'
+    for name in ('First', 'Second'):
+        write_mp3(root / f'IC3PEAK - {name}.mp3', artist='IC3PEAK', title=name)
+    synthetic_audio(source, artist='Ic3peak', title='Song')
+    ID3(source).save(source, v2_version=3)
+    before = snapshot(root)
+    for dry_run in (True, False):
+        _, report = run_cli(
+            tmp_path, monkeypatch, ['deep', 'run', str(root), '1'], dry_run=dry_run
+        )
+        ops = report_operations(report)
+        assert any(
+            op.get('target') == str(target)
+            and op.get('result') == ('ПРЕДЛОЖЕНИЕ' if dry_run else 'успех')
+            for op in ops
+        )
+        if dry_run:
+            assert snapshot(root) == before
+        else:
+            assert target.name in [p.name for p in root.iterdir()]
+            assert TagRepository().get_tags(target).tags == AudioTags('IC3PEAK', 'Song')
+            assert ID3(target).version == (2, 3, 0)
+
+
+@windows
+def test_v23_declined_rename_preserves_original_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'music'
+    root.mkdir()
+    source = root / 'First; Second - Song.mp3'
+    synthetic_audio(source, artist='First; Second', title='Song')
+    ID3(source).save(source, v2_version=3)
+    original = source.read_bytes()
+    for dry_run in (True, False):
+        _, report = run_cli(
+            tmp_path, monkeypatch, ['deep', 'run', str(root), 'y', 'n'], dry_run=dry_run
+        )
+        assert 'исходные теги сохранены' in report
+        assert not any(
+            op.get('kind') in ('tags', 'rename') for op in report_operations(report)
+        )
+        assert source.read_bytes() == original
 
 
 @pytest.mark.parametrize('deep', [False, True], ids=['safe', 'deep'])
