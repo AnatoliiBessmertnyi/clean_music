@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
@@ -9,7 +10,13 @@ from uuid import uuid4
 
 from audio_verification import audio_signature
 from file_state import FileIdentity, inspect_file
-from id3v23 import preserved_frames, write_text
+from id3v23 import (
+    id3v1_trailer,
+    preserved_frames,
+    updated_trailer,
+    verify_text,
+    write_text,
+)
 from publication_recovery import (
     ObservedFile,
     PublicationDecision,
@@ -21,10 +28,13 @@ from recovery_store import RecoveryStore
 from tag_ntfs import (
     Attributes,
     copy_protected,
+    copy_zone_identifier,
     delete_open_file,
+    guard_zone_identifier,
     guarded_file,
     move_open_file,
     read_attributes,
+    require_no_ads,
     restore_attributes,
 )
 from tag_repository import AudioTags, TagRepository
@@ -41,7 +51,7 @@ def _fingerprint(stream: BinaryIO) -> Fingerprint:
     return Fingerprint(*before, digest.hexdigest())
 
 
-def _attributes(data: object) -> Attributes:
+def _attributes(data: object, *, with_zone: bool) -> Attributes:
     if not isinstance(data, dict):
         raise ValueError('отсутствуют атрибуты NTFS')
     security, flags, created, modified = (
@@ -56,7 +66,14 @@ def _attributes(data: object) -> Attributes:
         and isinstance(created, int)
         and isinstance(modified, int)
     )
-    return Attributes(security, flags, created, modified)
+    zone = data.get('zone')
+    if with_zone:
+        if not isinstance(zone, str) or not re.fullmatch('[a-f0-9]{64}', zone):
+            raise ValueError('неверная контрольная сумма Zone.Identifier')
+    elif zone is not None:
+        raise ValueError('неожиданная контрольная сумма Zone.Identifier')
+    assert zone is None or isinstance(zone, str)
+    return Attributes(security, flags, created, modified, zone)
 
 
 @dataclass(frozen=True)
@@ -74,7 +91,7 @@ class TagIntent:
         cls, store: RecoveryStore, record: Path, data: dict[str, object]
     ) -> 'TagIntent':
         if (
-            data.get('version') not in (1, 2)
+            data.get('version') not in (1, 2, 3)
             or data.get('kind') != 'tags'
             or data.get('operation') != record.stem
             or (os.name == 'nt' and data.get('root') != list(store.root_id))
@@ -86,15 +103,20 @@ class TagIntent:
             raise ValueError('неизвестная фаза записи тегов') from exc
         source = _valid_name(data.get('source'))
         target = None
-        if data.get('version') == 2:
+        version = data.get('version')
+        if version == 2 or (version == 3 and data.get('target') is not None):
             target = _valid_name(data.get('target'))
             if (
                 Path(source).suffix.lower() != '.mp3'
                 or Path(target).suffix.lower() != '.mp3'
             ):
                 raise ValueError('неверный формат конечного имени ID3v2.3')
+        if version == 3 and Path(source).suffix.lower() != '.mp3':
+            raise ValueError('поток Zone.Identifier поддерживается только для MP3')
         original = Fingerprint.decode(data.get('original'))
-        attributes = _attributes(data.get('attributes'))
+        attributes = _attributes(
+            data.get('attributes'), with_zone=data.get('version') == 3
+        )
         raw_id = data.get('work_id')
         work_id = None
         if raw_id is not None:
@@ -129,7 +151,11 @@ class TagIntent:
         store.write(
             record,
             {
-                'version': 2 if self.target is not None else 1,
+                'version': 3
+                if self.attributes.zone
+                else 2
+                if self.target is not None
+                else 1,
                 'target': self.target,
                 'kind': 'tags',
                 'operation': record.stem,
@@ -173,15 +199,17 @@ class TagIntent:
                 return ObservedFile.UNKNOWN
             with guarded_file(path) as (handle, stream):
                 actual = _fingerprint(stream)
-                if (
-                    actual == self.original
-                    and read_attributes(handle, stream) == self.attributes
-                ):
+                if actual not in (self.original, self.ready):
+                    return ObservedFile.UNKNOWN
+                attrs = read_attributes(
+                    handle, stream, zone_path=path if self.attributes.zone else None
+                )
+                if actual == self.original and attrs == self.attributes:
                     return ObservedFile.ORIGINAL
                 if (
                     self.ready is not None
                     and actual == self.ready
-                    and read_attributes(handle, stream) == self.expected(self.ready)
+                    and attrs == self.expected(self.ready)
                 ):
                     return ObservedFile.VERIFIED_COPY
         except OSError:
@@ -190,15 +218,21 @@ class TagIntent:
 
 
 def _verify(
-    handle: int, stream: BinaryIO, fingerprint: Fingerprint, expected: Attributes
+    path: Path,
+    handle: int,
+    stream: BinaryIO,
+    fingerprint: Fingerprint,
+    expected: Attributes,
 ) -> None:
     if _fingerprint(stream) != fingerprint:
         raise OSError('содержимое или физическая идентичность файла изменились')
-    observed = read_attributes(handle, stream)
+    observed = read_attributes(
+        handle, stream, zone_path=path if expected.zone else None
+    )
     if observed != expected:
         fields = ', '.join(
             field
-            for field in ('security', 'flags', 'created', 'modified')
+            for field in ('security', 'flags', 'created', 'modified', 'zone')
             if getattr(observed, field) != getattr(expected, field)
         )
         raise OSError(f'атрибуты NTFS отличаются: {fields}')
@@ -252,7 +286,7 @@ def settle_tags(
         return False
     if decision is PublicationDecision.RESTORE_ORIGINAL:
         with guarded_file(saved, delete=True) as (handle, stream):
-            _verify(handle, stream, intent.original, intent.attributes)
+            _verify(saved, handle, stream, intent.original, intent.attributes)
             store.check()
             move_open_file(handle, source)
         return settle_tags(store, record, intent)
@@ -261,7 +295,7 @@ def settle_tags(
         PublicationDecision.CANCEL_AND_CLEAN_COPY,
     ):
         with guarded_file(source) as (origin, original_stream):
-            _verify(origin, original_stream, intent.original, intent.attributes)
+            _verify(source, origin, original_stream, intent.original, intent.attributes)
             if intent.phase is not PublicationPhase.CANCELLED:
                 intent = replace(intent, phase=PublicationPhase.CANCELLED)
                 intent.write(store, record)
@@ -272,7 +306,17 @@ def settle_tags(
                         raise OSError('рабочая копия подменена')
                     if intent.ready is not None:
                         _verify(
-                            handle, stream, intent.ready, intent.expected(intent.ready)
+                            work,
+                            handle,
+                            stream,
+                            intent.ready,
+                            intent.expected(intent.ready),
+                        )
+                    else:
+                        require_no_ads(
+                            handle,
+                            'очистка незавершённой копии отклонена',
+                            allow_zone=intent.attributes.zone is not None,
                         )
                     store.check()
                     delete_open_file(handle)
@@ -280,15 +324,28 @@ def settle_tags(
         ready = intent.ready
         assert ready is not None
         expected = intent.expected(ready)
-        with guarded_file(published_path) as (published, result):
-            _verify(published, result, ready, expected)
-            with guarded_file(saved, delete=True) as (handle, stream):
-                _verify(handle, stream, intent.original, intent.attributes)
+        with (
+            guarded_file(published_path) as (published, result),
+            guard_zone_identifier(published_path, expected.zone),
+        ):
+            _verify(published_path, published, result, ready, expected)
+            with (
+                guarded_file(saved, delete=True) as (handle, stream),
+                guard_zone_identifier(saved, expected.zone),
+            ):
+                _verify(saved, handle, stream, intent.original, intent.attributes)
                 if intent.phase is not PublicationPhase.CONFIRMED:
                     intent = replace(intent, phase=PublicationPhase.CONFIRMED)
                     intent.write(store, record)
-                _verify(handle, stream, intent.original, intent.attributes)
-                if read_attributes(published, result) != expected:
+                _verify(saved, handle, stream, intent.original, intent.attributes)
+                if (
+                    read_attributes(
+                        published,
+                        result,
+                        zone_path=published_path if expected.zone else None,
+                    )
+                    != expected
+                ):
                     raise OSError(
                         'права или атрибуты результата изменились перед очисткой'
                     )
@@ -324,6 +381,7 @@ def _publish_tags(
     record: Path,
     target: Path | None = None,
     expected_tags: AudioTags | None = None,
+    allow_zone: bool = False,
 ) -> FileIdentity:
     store.check()
     with guarded_file(source) as (handle, stream):
@@ -333,7 +391,11 @@ def _publish_tags(
         intent = TagIntent(
             source.name,
             original,
-            read_attributes(handle, stream),
+            read_attributes(
+                handle,
+                stream,
+                zone_path=source if target is not None or allow_zone else None,
+            ),
             target=target.name if target else None,
         )
         if target is not None:
@@ -346,6 +408,7 @@ def _publish_tags(
             if target != source and os.path.lexists(target):
                 raise OSError('конфликт конечного имени; теги сохранены')
             frames = preserved_frames(stream, artist, title)
+            trailer = updated_trailer(stream, artist, title)
         _, work, saved = intent.paths(store, record)
         intent.write(store, record, initial=True)
 
@@ -371,6 +434,8 @@ def _publish_tags(
                 before.file_id,
             ) != intent.work_id or before.sha256 != original.sha256:
                 raise OSError('содержимое или идентичность рабочей копии отличается')
+            if intent.attributes.zone is not None:
+                copy_zone_identifier(source, work)
             if target is None:
                 repo.save_work_tags(work, work_stream, artist, title)
             else:
@@ -384,11 +449,12 @@ def _publish_tags(
                 raise OSError('рабочая копия подменена')
             if repo.tag_snapshot(work, artist, title, result=True) != tags:
                 raise OSError('проверка целевых и сохраняемых тегов не пройдена')
-            if (
-                target is not None
-                and preserved_frames(work_stream, artist, title) != frames
-            ):
-                raise OSError('посторонние фреймы ID3v2.3 изменились')
+            if target is not None:
+                verify_text(work_stream, artist, title)
+                if preserved_frames(work_stream, artist, title) != frames:
+                    raise OSError('посторонние фреймы ID3v2.3 изменились')
+                if id3v1_trailer(work_stream) != trailer:
+                    raise OSError('проверка сохранности ID3v1 не пройдена')
             result_audio = (
                 audio_signature(command, work, id3v23=True)
                 if target
@@ -396,15 +462,17 @@ def _publish_tags(
             )
             if result_audio != audio:
                 raise OSError('аудиоданные рабочей копии изменились')
-            _verify(work_handle, work_stream, ready, intent.expected(ready))
+            _verify(work, work_handle, work_stream, ready, intent.expected(ready))
             intent = replace(intent, phase=PublicationPhase.READY, ready=ready)
             intent.write(store, record)
     with (
         guarded_file(source, delete=True) as (original_handle, original_stream),
         guarded_file(work, delete=True) as (work_handle, work_stream),
+        guard_zone_identifier(source, intent.attributes.zone),
+        guard_zone_identifier(work, intent.attributes.zone),
     ):
-        _verify(original_handle, original_stream, original, intent.attributes)
-        _verify(work_handle, work_stream, ready, intent.expected(ready))
+        _verify(source, original_handle, original_stream, original, intent.attributes)
+        _verify(work, work_handle, work_stream, ready, intent.expected(ready))
         if target is not None and target != source and os.path.lexists(target):
             raise OSError('конечное имя занято перед публикацией')
         intent = replace(intent, phase=PublicationPhase.PUBLISHING)
@@ -438,6 +506,7 @@ def publish_tags(
     *,
     target: Path | None = None,
     expected_tags: AudioTags | None = None,
+    allow_zone: bool = False,
 ) -> FileIdentity:
     if source.parent != store.root:
         raise OSError('путь находится за пределами каталога восстановления')
@@ -454,6 +523,7 @@ def publish_tags(
             record,
             target,
             expected_tags,
+            allow_zone and source.suffix.lower() == '.mp3',
         )
     except PublicationError:
         raise

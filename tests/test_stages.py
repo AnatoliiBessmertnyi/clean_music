@@ -595,7 +595,8 @@ def test_late_stages_keep_input_order_and_identity_without_rescan(
     ]
     assert ctx.registry.current_paths() == [neighbor, final]
     assert repo.read_tags_uncached(final).tags == AudioTags('Artist', 'Title')
-    assert ctx.get_stat('tags_written') == ctx.get_stat('artists_normalized') == 1
+    assert ctx.get_stat('tags_written') == 2
+    assert ctx.get_stat('artists_normalized') == 1
     assert ctx.get_stat('renamed_by_tags') == 2
 
 

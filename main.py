@@ -215,7 +215,8 @@ def _process(
     )
     interactor.display(f'Удалено дубликатов: {counts.get("duplicates_removed", 0)}')
     interactor.display(f'Переименовано по тегам: {counts.get("renamed_by_tags", 0)}')
-    interactor.display(f'Записано тегов: {counts.get("tags_written", 0)}')
+    tag_label = 'Запланировано записей тегов' if ctx.dry_run else 'Записано тегов'
+    interactor.display(f'{tag_label}: {counts.get("tags_written", 0)}')
     interactor.display(
         f'Нормализовано исполнителей: '
         f'{counts.get("artists_normalized", 0)} файлов '

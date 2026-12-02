@@ -7,7 +7,7 @@ from pathlib import Path
 from audio_verification import audio_signature, find_ffprobe
 from context import SessionContext
 from file_state import FileRecord, OperationResult, OperationStatus
-from id3v23 import preserved_frames
+from id3v23 import id3v1_trailer, preserved_frames, updated_trailer
 from interactor import UserInteractor
 from naming import remove_junk, split_qualifiers
 from parsing import parse_artist_title
@@ -43,7 +43,10 @@ class FileExecutor:
         physical = ctx.registry.physical_path(ctx.registry.track(path))
         try:
             with physical.open('rb') as stream:
-                return stream.read(4) == b'ID3\x03'
+                header = stream.read(4)
+                return header == b'ID3\x03' or (
+                    not header.startswith(b'ID3') and bool(id3v1_trailer(stream))
+                )
         except OSError:
             return False
 
@@ -96,8 +99,9 @@ class FileExecutor:
                 ):
                     raise OSError('конечное имя занято')
                 with guarded_file(physical) as (handle, stream):
-                    read_attributes(handle, stream)
+                    read_attributes(handle, stream, zone_path=physical)
                     preserved_frames(stream, new_artist, new_title)
+                    updated_trailer(stream, new_artist, new_title)
                     audio_signature(command, physical, id3v23=True)
                 repo.simulate_update_tags(source, artist, title)
                 ctx.registry.mark_content_modeled(record.id)
@@ -152,6 +156,7 @@ class FileExecutor:
                 )
             if source in ctx.missing_files:
                 ctx.missing_files.remove(source)
+            ctx.increment_stat('tags_written')
             return OperationResult(
                 OperationStatus.SIMULATED if ctx.dry_run else OperationStatus.SUCCESS,
                 target,
@@ -256,10 +261,10 @@ class FileExecutor:
         )
         if result.is_model_change:
             ctx.registry.mark_content_modeled(record.id)
-        if (
-            result.is_confirmed_change or result.is_model_change
-        ) and current in ctx.missing_files:
-            ctx.missing_files.remove(current)
+        if result.is_confirmed_change or result.is_model_change:
+            ctx.increment_stat('tags_written')
+            if current in ctx.missing_files:
+                ctx.missing_files.remove(current)
         if result.status in (OperationStatus.ERROR, OperationStatus.UNCERTAIN):
             ctx.block_path(current, result.reason)
             if result.reason != 'ffprobe недоступен':
@@ -297,6 +302,7 @@ class FileExecutor:
                 command,
                 artist,
                 title,
+                allow_zone=ctx.deep,
             )
         except PublicationError as exc:
             if exc.confirmed is None:
