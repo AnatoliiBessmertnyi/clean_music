@@ -94,8 +94,11 @@ def _update_tags(
     ctx: SessionContext,
     repo: TagRepository,
     interactor: UserInteractor,
+    expected: MetadataRead,
 ) -> bool:
-    result = _file_executor.write_tags(path, artist, title, ctx, repo, interactor)
+    result = _file_executor.write_tags(
+        path, artist, title, ctx, repo, interactor, expected=expected
+    )
     return result.is_confirmed_change or result.is_model_change
 
 
@@ -142,7 +145,8 @@ class JunkCleaningStage:
         """Очищает мусор из тегов исполнителя и названия."""
         candidates = []
         for f in files:
-            tags = repo.get_tags(f).complete_tags
+            metadata = repo.get_tags(f)
+            tags = metadata.complete_tags
             if not tags:
                 continue
 
@@ -151,14 +155,14 @@ class JunkCleaningStage:
             new_title = remove_junk(title)
 
             if new_artist != artist or new_title != title:
-                candidates.append((f, artist, title, new_artist, new_title))
+                candidates.append((f, artist, title, new_artist, new_title, metadata))
 
         if not candidates:
             interactor.display('  Файлов с мусором в тегах не найдено.')
             return
 
         interactor.display(f'\nНайдено {len(candidates)} файлов с мусором в тегах:')
-        for i, (f, artist, title, new_artist, new_title) in enumerate(candidates, 1):
+        for i, (f, artist, title, new_artist, new_title, _) in enumerate(candidates, 1):
             interactor.display(f'  {i}. {f.name}')
             if new_artist != artist:
                 interactor.display(f'      Исполнитель: {artist!r} → {new_artist!r}')
@@ -173,8 +177,8 @@ class JunkCleaningStage:
 
         cleaned_count = 0
         for i in idx:
-            f, _, _, new_artist, new_title = candidates[i]
-            if _update_tags(f, new_artist, new_title, ctx, repo, interactor):
+            f, _, _, new_artist, new_title, metadata = candidates[i]
+            if _update_tags(f, new_artist, new_title, ctx, repo, interactor, metadata):
                 label = 'Запланирована очистка тегов' if ctx.dry_run else 'Теги очищены'
                 interactor.display(f'  {label}: {f.name}')
                 cleaned_count += 1
@@ -221,7 +225,7 @@ class TagRenamingStage:
     """Этап 3: Переименование файлов по тегам с нормализацией метаданных."""
 
     def __init__(self) -> None:
-        self._pending_v23: dict[Path, tuple[AudioTags, AudioTags]] = {}
+        self._pending_v23: dict[Path, tuple[MetadataRead, AudioTags]] = {}
 
     def _tags(self, path: Path, repo: TagRepository) -> AudioTags | None:
         pending = self._pending_v23.get(path)
@@ -235,20 +239,20 @@ class TagRenamingStage:
         ctx: SessionContext,
         repo: TagRepository,
         interactor: UserInteractor,
+        expected: MetadataRead,
     ) -> bool:
         if _file_executor.is_deep_v23(path, ctx):
-            original = repo.get_tags(path).complete_tags
-            if original is not None:
+            if expected.complete_tags is not None:
                 pending = self._pending_v23.get(path)
                 self._pending_v23[path] = (
-                    pending[0] if pending else original,
+                    pending[0] if pending else expected,
                     AudioTags(artist, title),
                 )
                 interactor.display(
                     f'{path.name}: теги подготовлены до выбора конечного имени'
                 )
             return False
-        return _update_tags(path, artist, title, ctx, repo, interactor)
+        return _update_tags(path, artist, title, ctx, repo, interactor, expected)
 
     def _rename(
         self,
@@ -281,9 +285,10 @@ class TagRenamingStage:
         ctx: SessionContext,
         repo: TagRepository,
         interactor: UserInteractor,
+        expected: MetadataRead,
     ) -> bool:
         self._pending_v23.pop(path, None)
-        return _update_tags(path, artist, title, ctx, repo, interactor)
+        return _update_tags(path, artist, title, ctx, repo, interactor, expected)
 
     @property
     def name(self) -> str:
@@ -337,9 +342,11 @@ class TagRenamingStage:
         repo: TagRepository,
         interactor: UserInteractor,
     ) -> list[Path]:
-        feat_candidates: list[tuple[Path, str, str, str, str, str]] = []
+        feat_candidates: list[tuple[Path, str, str, str, str, str, MetadataRead]] = []
         for f in files:
-            tags = self._tags(f, repo)
+            metadata = repo.get_tags(f)
+            pending = self._pending_v23.get(f)
+            tags = pending[1] if pending else metadata.complete_tags
             if not tags:
                 continue
 
@@ -358,7 +365,7 @@ class TagRenamingStage:
                     new_artist, new_title, f.suffix, source_stem=f.stem
                 )
                 feat_candidates.append(
-                    (f, artist, title, new_artist, new_title, new_filename)
+                    (f, artist, title, new_artist, new_title, new_filename, metadata)
                 )
 
         if not feat_candidates:
@@ -368,7 +375,7 @@ class TagRenamingStage:
         interactor.display(
             f'\nНайдено {len(feat_candidates)} файлов для нормализации (feat.):'
         )
-        for i, (f, artist, title, new_artist, new_title, new_filename) in enumerate(
+        for i, (f, artist, title, new_artist, new_title, new_filename, _) in enumerate(
             feat_candidates, 1
         ):
             interactor.display(f'\n  {i}. {f.name}')
@@ -389,8 +396,10 @@ class TagRenamingStage:
 
         normalized_count = 0
         for i in selected_indices:
-            f, _, _, new_artist, new_title, _ = feat_candidates[i]
-            if self._stage_tags(f, new_artist, new_title, ctx, repo, interactor):
+            f, _, _, new_artist, new_title, _, metadata = feat_candidates[i]
+            if self._stage_tags(
+                f, new_artist, new_title, ctx, repo, interactor, metadata
+            ):
                 ctx.log_debug(f'Нормализован (feat.): {f.name}')
                 normalized_count += 1
 
@@ -408,15 +417,17 @@ class TagRenamingStage:
         repo: TagRepository,
         interactor: UserInteractor,
     ) -> list[Path]:
-        sep_candidates: list[tuple[Path, str, str, str]] = []
+        sep_candidates: list[tuple[Path, str, str, str, MetadataRead]] = []
         for f in files:
-            tags = self._tags(f, repo)
+            metadata = repo.get_tags(f)
+            pending = self._pending_v23.get(f)
+            tags = pending[1] if pending else metadata.complete_tags
             if not tags:
                 continue
             artist, title = str(tags.artist), str(tags.title)
             new_artist = normalize_artist_separators(artist)
             if new_artist != artist:
-                sep_candidates.append((f, artist, title, new_artist))
+                sep_candidates.append((f, artist, title, new_artist, metadata))
 
         if not sep_candidates:
             interactor.display('  Файлов для нормализации разделителей не найдено.')
@@ -425,7 +436,7 @@ class TagRenamingStage:
         interactor.display(
             f'\nНайдено {len(sep_candidates)} файлов для нормализации разделителей:'
         )
-        for i, (f, artist, _title, new_artist) in enumerate(sep_candidates, 1):
+        for i, (f, artist, _title, new_artist, _) in enumerate(sep_candidates, 1):
             interactor.display(f'\n  {i}. {f.name}')
             interactor.display('      БЫЛО:')
             interactor.display(f'        Исполнитель: {artist!r}')
@@ -440,9 +451,8 @@ class TagRenamingStage:
 
         normalized_count = 0
         for i in selected_indices:
-            f, _, _, new_artist = sep_candidates[i]
-            title = sep_candidates[i][2]
-            if self._stage_tags(f, new_artist, title, ctx, repo, interactor):
+            f, _, title, new_artist, metadata = sep_candidates[i]
+            if self._stage_tags(f, new_artist, title, ctx, repo, interactor, metadata):
                 ctx.log_debug(f'Нормализован (разделители): {f.name}')
                 normalized_count += 1
 
@@ -741,10 +751,14 @@ class TagRenamingStage:
             'E': [],
         }
 
+        expected_by_path = {}
         for f, file_title, new_name in active_mismatch:
-            tags = self._tags(f, repo)
+            pending = self._pending_v23.get(f)
+            metadata = pending[0] if pending else repo.get_tags(f)
+            tags = pending[1] if pending else metadata.complete_tags
             if not tags:
                 continue
+            expected_by_path[f] = metadata
             tag_artist, tag_title = tags.artist, tags.title
             category = categorize_mismatch(f, file_title, tag_title, tag_artist)
             categorized[category].append(
@@ -842,7 +856,12 @@ class TagRenamingStage:
                                 proposed
                                 and proposed != (tag_artist, tag_title)
                                 and self._use_filename_tags(
-                                    f, *proposed, ctx, repo, interactor
+                                    f,
+                                    *proposed,
+                                    ctx,
+                                    repo,
+                                    interactor,
+                                    expected_by_path[f],
                                 )
                             ):
                                 ctx.log_debug(f'Теги обновлены из имени: {f.name}')
@@ -912,7 +931,13 @@ class TagRenamingStage:
                             parsed
                             and parsed != (tag_artist, tag_title)
                             and self._use_filename_tags(
-                                f, parsed[0], parsed[1], ctx, repo, interactor
+                                f,
+                                parsed[0],
+                                parsed[1],
+                                ctx,
+                                repo,
+                                interactor,
+                                expected_by_path[f],
                             )
                         ):
                             ctx.log_debug(f'Теги обновлены из имени: {f.name}')
@@ -1193,11 +1218,18 @@ class TagWritingStage:
             combined = _file_executor.is_deep_v23(f, ctx)
             if combined:
                 result = _file_executor.write_v23(
-                    f, f.with_name(new_filename), artist, title, ctx, repo, interactor
+                    f,
+                    f.with_name(new_filename),
+                    artist,
+                    title,
+                    ctx,
+                    repo,
+                    interactor,
+                    expected=metadata,
                 )
             else:
                 result = _file_executor.write_tags(
-                    f, artist, title, ctx, repo, interactor
+                    f, artist, title, ctx, repo, interactor, expected=metadata
                 )
             if not (result.is_confirmed_change or result.is_model_change):
                 continue
@@ -1286,7 +1318,8 @@ class ArtistNormalizationStage:
         file_ids = ctx.file_ids(files)
         files = ctx.present_paths(file_ids)
 
-        artist_variations = find_artist_variations(files, repo)
+        metadata_by_path = {path: repo.get_tags(path) for path in files}
+        artist_variations = find_artist_variations(metadata_by_path)
         ids_by_path = {path: ctx.registry.track(path).id for path in files}
         unique_normalized: set[str] = set()
 
@@ -1342,7 +1375,8 @@ class ArtistNormalizationStage:
                 if file_id in processed_files or individual_artist == canonical:
                     continue
                 f = ctx.present_path(file_id)
-                if f is None or (tags := repo.get_tags(f).complete_tags) is None:
+                metadata = metadata_by_path[original]
+                if f is None or (tags := metadata.complete_tags) is None:
                     continue
 
                 new_full_artist = re.sub(
@@ -1364,11 +1398,17 @@ class ArtistNormalizationStage:
                         ctx,
                         repo,
                         interactor,
-                        expected=tags,
+                        expected=metadata,
                     )
                 else:
                     result = _file_executor.write_tags(
-                        f, new_full_artist, tags.title, ctx, repo, interactor
+                        f,
+                        new_full_artist,
+                        tags.title,
+                        ctx,
+                        repo,
+                        interactor,
+                        expected=metadata,
                     )
                 if not (result.is_confirmed_change or result.is_model_change):
                     continue
@@ -1386,6 +1426,12 @@ class ArtistNormalizationStage:
                         )
                         if renamed.is_confirmed_change or renamed.is_model_change:
                             ctx.increment_stat('renamed_by_tags')
+
+                current = ctx.present_path(file_id)
+                if current is not None:
+                    updated = repo.get_tags(current)
+                    if updated.tags == AudioTags(new_full_artist, tags.title):
+                        metadata_by_path[original] = updated
 
         ctx.increment_stat('artists_normalized_unique', len(unique_normalized))
         return ctx.present_paths(file_ids)
@@ -1486,11 +1532,11 @@ class ManualInputStage:
                 if target is None:
                     continue
                 result = _file_executor.write_v23(
-                    f, target, artist, title, ctx, repo, interactor
+                    f, target, artist, title, ctx, repo, interactor, expected=metadata
                 )
             else:
                 result = _file_executor.write_tags(
-                    f, artist, title, ctx, repo, interactor
+                    f, artist, title, ctx, repo, interactor, expected=metadata
                 )
             if not (result.is_confirmed_change or result.is_model_change):
                 continue

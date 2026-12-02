@@ -16,7 +16,7 @@ from interactor import ConsoleInteractor, UserInteractor
 from pipeline import AudioProcessingPipeline
 from pipeline_utils import simulate_rename
 from recovery_store import RecoveryStore
-from tag_repository import AudioTags, ReadStatus, TagRepository
+from tag_repository import AudioTags, MetadataRead, ReadStatus, TagRepository
 from tests.test_pipeline_utils import Interactor, MemoryRepository, admit, windows
 from tests.test_tag_publication import synthetic_audio
 from tests.test_tag_repository import write_mp3
@@ -34,10 +34,11 @@ def memory_tag_publication(monkeypatch: pytest.MonkeyPatch) -> None:
         ctx: SessionContext,
         repo: TagRepository,
         interactor: UserInteractor,
+        expected: MetadataRead,
     ) -> tuple[OperationStatus, str]:
         if isinstance(repo, MemoryRepository):
             return repo._write_to_disk(path, artist, title)
-        return original(path, record, artist, title, ctx, repo, interactor)
+        return original(path, record, artist, title, ctx, repo, interactor, expected)
 
     monkeypatch.setattr(FileExecutor, '_publish_tag_change', staticmethod(publish))
 
@@ -49,6 +50,33 @@ def model_platform_guard(monkeypatch: pytest.MonkeyPatch) -> None:
         guard = Mock(return_value=True)
         monkeypatch.setattr('file_operations.modification_allowed', guard)
         monkeypatch.setattr('pipeline_utils.modification_allowed', guard)
+
+
+@windows
+@pytest.mark.parametrize('deep', [False, True])
+def test_junk_tag_choice_is_bound_to_the_values_shown(
+    tmp_path: Path, deep: bool
+) -> None:
+    source = write_mp3(tmp_path / 'Track.mp3', artist='Artist', title='Song (vksaver)')
+
+    class ExternalEdit(Interactor):
+        edited: bytes
+
+        def prompt(self, message: str, default: str = '') -> str:
+            write_mp3(source, artist='Artist', title='External title')
+            self.edited = source.read_bytes()
+            return ''
+
+    ui, repo = ExternalEdit(), TagRepository()
+    store = RecoveryStore(tmp_path)
+    ctx = SessionContext(False, False, target_dir=tmp_path, recovery=store, deep=deep)
+    admit(ctx, source)
+    with store.session():
+        stages.JunkCleaningStage().execute([source], ctx, repo, ui)
+        assert not store.records()
+    assert source.read_bytes() == ui.edited
+    assert ctx.get_stat('tags_written') == 0
+    assert any('изменились после выбора' in message for message in ui.messages)
 
 
 @pytest.mark.usefixtures('model_platform_guard')
@@ -585,7 +613,7 @@ def test_late_stages_keep_input_order_and_identity_without_rescan(
             neighbor,
             final,
         ], ui.messages
-    variations.assert_called_once_with([neighbor, intermediate], repo)
+    assert list(variations.call_args.args[0]) == [neighbor, intermediate]
     file_id = ctx.registry.track(source).id
     assert ctx.registry.id_for(final) == file_id
     assert ctx.registry.id_for(outsider) is None

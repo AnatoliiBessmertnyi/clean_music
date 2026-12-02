@@ -13,6 +13,7 @@ from file_state import FileIdentity, inspect_file
 from id3v23 import (
     id3v1_trailer,
     preserved_frames,
+    preserved_v24_repeated_frames,
     updated_trailer,
     verify_text,
     write_text,
@@ -37,7 +38,7 @@ from tag_ntfs import (
     require_no_ads,
     restore_attributes,
 )
-from tag_repository import AudioTags, TagRepository
+from tag_repository import MetadataRead, TagRepository
 
 
 def _fingerprint(stream: BinaryIO) -> Fingerprint:
@@ -379,8 +380,9 @@ def _publish_tags(
     artist: str | None,
     title: str | None,
     record: Path,
+    expected: MetadataRead,
+    *,
     target: Path | None = None,
-    expected_tags: AudioTags | None = None,
     allow_zone: bool = False,
 ) -> FileIdentity:
     store.check()
@@ -388,6 +390,7 @@ def _publish_tags(
         original = _fingerprint(stream)
         if (original.volume, original.file_id) != identity:
             raise OSError('оригинал подменён')
+        repo.require_expected(source, stream, expected)
         intent = TagIntent(
             source.name,
             original,
@@ -398,17 +401,16 @@ def _publish_tags(
             ),
             target=target.name if target else None,
         )
+        repeated_v24 = None
         if target is not None:
-            if (
-                expected_tags is None
-                or repo.read_open_tags(source, stream).tags != expected_tags
-            ):
-                raise OSError('теги изменились после выбора')
             validate_v23_target(source, target)
             if target != source and os.path.lexists(target):
                 raise OSError('конфликт конечного имени; теги сохранены')
             frames = preserved_frames(stream, artist, title)
             trailer = updated_trailer(stream, artist, title)
+        elif source.suffix.lower() == '.mp3':
+            repeated_v24 = preserved_v24_repeated_frames(stream)
+        tags = repo.tag_snapshot(source, artist, title)
         _, work, saved = intent.paths(store, record)
         intent.write(store, record, initial=True)
 
@@ -426,7 +428,6 @@ def _publish_tags(
             if target
             else audio_signature(command, source)
         )
-        tags = repo.tag_snapshot(source, artist, title)
         with guarded_file(work, write=True) as (work_handle, work_stream):
             before = _fingerprint(work_stream)
             if (
@@ -449,6 +450,11 @@ def _publish_tags(
                 raise OSError('рабочая копия подменена')
             if repo.tag_snapshot(work, artist, title, result=True) != tags:
                 raise OSError('проверка целевых и сохраняемых тегов не пройдена')
+            if (
+                repeated_v24 is not None
+                and preserved_v24_repeated_frames(work_stream) != repeated_v24
+            ):
+                raise OSError('повторяющиеся фреймы ID3v2.4 изменились')
             if target is not None:
                 verify_text(work_stream, artist, title)
                 if preserved_frames(work_stream, artist, title) != frames:
@@ -505,7 +511,7 @@ def publish_tags(
     title: str | None,
     *,
     target: Path | None = None,
-    expected_tags: AudioTags | None = None,
+    expected: MetadataRead,
     allow_zone: bool = False,
 ) -> FileIdentity:
     if source.parent != store.root:
@@ -521,9 +527,9 @@ def publish_tags(
             artist,
             title,
             record,
-            target,
-            expected_tags,
-            allow_zone and source.suffix.lower() == '.mp3',
+            expected,
+            target=target,
+            allow_zone=allow_zone and source.suffix.lower() == '.mp3',
         )
     except PublicationError:
         raise
