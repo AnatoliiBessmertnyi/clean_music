@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from audio_verification import find_ffmpeg_tool, find_ffprobe
+from audio_verification import FFMPEG_CREATION_FLAGS, find_ffmpeg_tool, find_ffprobe
 
 _TARGET_LUFS = -18.0
 _TOLERANCE_LU = 0.5
@@ -80,6 +80,7 @@ def _run(ffmpeg: str, source: Path, *output: str) -> subprocess.CompletedProcess
         stderr=subprocess.PIPE,
         encoding='utf-8',
         errors='replace',
+        creationflags=FFMPEG_CREATION_FLAGS,
         check=False,
     )
 
@@ -164,6 +165,7 @@ def normalize_mp3_into(source: Path, path: Path) -> NormalizedMP3:
         capture_output=True,
         encoding='utf-8',
         errors='replace',
+        creationflags=FFMPEG_CREATION_FLAGS,
         check=False,
     )
     if probe.returncode or probe.stderr or probe.stdout.split() != ['mp3']:

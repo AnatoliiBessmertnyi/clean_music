@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QPushButton,
     QSplitter,
     QTableView,
+    QTabWidget,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -48,6 +49,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
 
 from cleanup_interaction import Answer, Question, StageEvent
 from cleanup_runner import CleanupResult, run_cleanup
+from export_gui import ExportPage
 from preview_results import PreviewRow, preview_rows
 from report_events import Operation
 from run_report import FileChange
@@ -73,7 +75,7 @@ QWidget { background: #1c1e21; color: #f0f0f1; font-size: 15px; }
 QPushButton, QLineEdit { padding: 8px 12px; border: 1px solid #67696d;
     border-radius: 6px; background: #282a2d; }
 QPushButton:hover { border-color: #ffc455; }
-QPushButton:checked, QPushButton#preview { background: #ffc455; color: #171717;
+QPushButton:checked, QPushButton#preview:enabled { background: #ffc455; color: #171717;
     font-weight: bold; border-color: #ffc455; }
 QPushButton:disabled { background: #282a2d; color: #a4a4a8; border-color: #44464a; }
 QPushButton:focus, QLineEdit:focus { border-color: #ffc455; }
@@ -81,10 +83,15 @@ QLabel#section { color: #ffc455; font-weight: bold; padding: 5px 0; }
 QLabel#heading { font-size: 29px; font-weight: bold; }
 QLabel#phases { padding: 6px 0; }
 QFrame[frameShape="4"], QSplitter::handle { color: #56585d; background: #56585d; }
-QTableView, QPlainTextEdit, QListWidget, QTextBrowser { border: 1px solid #424448; }
+QTableView, QTreeWidget, QPlainTextEdit, QListWidget, QTextBrowser { border: 1px solid #424448; }
+QTabBar::tab { background: #282a2d; padding: 9px 22px; border-bottom: 3px solid #424448; }
+QTabBar::tab:selected { border-bottom-color: #ffc455; }
+QTabBar::tab:disabled { color: #a4a4a8; }
+QProgressBar { border: 0; background: #424448; }
+QProgressBar::chunk { background: #ffc455; }
 QHeaderView::section { background: #2b2d30; color: #f0f0f1; padding: 9px;
     border: 0; text-align: left; }
-QTableView::item:selected, QListWidget::item:selected {
+QTableView::item:selected, QTreeWidget::item:selected, QListWidget::item:selected {
     background: #594322; color: #fff3da; }
 """
 
@@ -300,13 +307,15 @@ class PreviewWindow(QMainWindow):
         self.report_path: Path | None = None
 
         page = QWidget()
-        self.setCentralWidget(page)
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+        self.tabs.addTab(page, 'Очистка')
+        self.export_page = ExportPage()
+        self.tabs.addTab(self.export_page, 'Экспорт MP3')
+        self.export_page.busy_changed.connect(self.set_cleanup_available)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(22, 12, 22, 18)
         layout.setSpacing(11)
-        section = QLabel('Очистка')
-        section.setObjectName('section')
-        layout.addWidget(section)
         self.controls = QWidget()
         controls = QHBoxLayout(self.controls)
         controls.setContentsMargins(0, 0, 0, 0)
@@ -408,6 +417,10 @@ class PreviewWindow(QMainWindow):
         self.run_finished.connect(self.finish_run)
         self.setStyleSheet(STYLESHEET)
 
+    @Slot(bool)
+    def set_cleanup_available(self, export_running: bool) -> None:
+        self.tabs.setTabEnabled(0, not export_running)
+
     @Slot()
     def choose_directory(self) -> None:
         path = QFileDialog.getExistingDirectory(
@@ -454,11 +467,12 @@ class PreviewWindow(QMainWindow):
 
     def start_run(self, *, dry_run: bool) -> None:
         directory, mode = self.selection()
-        if self.running or not directory:
+        if self.running or self.export_page.running or not directory:
             return
         self.dry_run = dry_run
         self.preview_selection = None
         self.running = True
+        self.tabs.setTabEnabled(1, False)
         self.update_apply()
         self.cancellation.clear()
         self.completed_stages = 0
@@ -530,6 +544,7 @@ class PreviewWindow(QMainWindow):
         self, result: CleanupResult | None, rows: list[ResultRow], errors: str
     ) -> None:
         self.running = False
+        self.tabs.setTabEnabled(1, True)
         self.controls.setEnabled(True)
         self.stop.setEnabled(False)
         self.report_path = result.report_path if result else None
@@ -675,7 +690,10 @@ class PreviewWindow(QMainWindow):
 
     @override
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.running:
+        if self.export_page.running:
+            self.export_page.cancel_run()
+            event.ignore()
+        elif self.running:
             self.cancel_run()
             event.ignore()
         else:
