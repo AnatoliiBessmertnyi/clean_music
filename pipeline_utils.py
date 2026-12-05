@@ -32,7 +32,7 @@ from parsing import parse_artist_title
 from recovery import begin_rename, recover_renames, settle_rename
 from recovery_store import RecoveryStore
 from report_events import log_operation
-from tag_repository import TagRepository
+from tag_repository import MetadataRead, TagRepository
 
 
 def select_indices(
@@ -823,12 +823,12 @@ def _apply_copy_decisions(
 
 
 def find_artist_variations(
-    files: list[Path], repo: TagRepository
+    metadata_by_path: dict[Path, MetadataRead],
 ) -> dict[str, list[tuple[Path, str, str]]]:
     """Находит разные варианты написания одного исполнителя."""
     artist_map: dict[str, list[tuple[Path, str, str]]] = {}
-    for f in files:
-        tags = repo.get_tags(f).complete_tags
+    for f, metadata in metadata_by_path.items():
+        tags = metadata.complete_tags
         if tags:
             full_artist = tags.artist.strip()
             individual_artists = [

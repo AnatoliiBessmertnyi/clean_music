@@ -2,9 +2,9 @@
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
-from os import stat_result
+from os import fstat, stat_result
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -17,6 +17,7 @@ from mutagen.mp4 import MP4
 from mutagen.oggvorbis import OggVorbis
 
 from file_state import OperationResult, OperationStatus
+from id3v23 import id3_tag_digest
 from report_events import log_operation
 
 logger = logging.getLogger('clean_music')
@@ -60,6 +61,8 @@ class MetadataRead:
     tags: AudioTags | None
     info: AudioInfo | None = None
     error: str | None = None
+    stamp: tuple[int, ...] | None = field(default=None, compare=False)
+    fields: tuple[object, ...] = ()
 
     @property
     def status(self) -> ReadStatus:
@@ -133,6 +136,7 @@ class TagRepository:
         if stamp is not None and result.tags is not None:
             try:
                 if _fingerprint(source.stat()) == stamp:
+                    result = replace(result, stamp=stamp)
                     self._cache[key] = (stamp, result)
                     return result
             except OSError as exc:
@@ -149,11 +153,18 @@ class TagRepository:
         simulated: bool,
         publish: Callable[[str | None, str | None], tuple[OperationStatus, str]]
         | None = None,
+        expected: MetadataRead | None = None,
     ) -> OperationResult:
         """Применяет запись тегов и публикует её результат."""
         tags = AudioTags(artist, title)
         key = filepath.absolute()
         before = self.get_tags(filepath)
+        if expected is not None and (
+            before != expected or before.stamp != expected.stamp
+        ):
+            reason = 'теги или файл изменились после выбора'
+            log_operation('tags', filepath, 'отказ', reason, proposed=simulated)
+            return OperationResult(OperationStatus.ERROR, filepath, reason)
         if before.tags == tags:
             return OperationResult(OperationStatus.NOOP, filepath, 'теги не изменились')
         if simulated and before.tags is not None:
@@ -202,6 +213,17 @@ class TagRepository:
         stream.seek(0)
         return self._read_tags(filepath, stream)
 
+    def require_expected(
+        self, path: Path, stream: BinaryIO, expected: MetadataRead
+    ) -> None:
+        # Windows stat и fstat могут по-разному передать st_ctime.
+        if (
+            expected.stamp is None
+            or _fingerprint(fstat(stream.fileno()))[:4] != expected.stamp[:4]
+            or self.read_open_tags(path, stream) != expected
+        ):
+            raise OSError('теги или файл изменились после выбора')
+
     @staticmethod
     def _read_tags(filepath: Path, source: Path | BinaryIO) -> MetadataRead:
         ext = filepath.suffix.lower()
@@ -220,10 +242,16 @@ class TagRepository:
             audio = parser(source)
             artist = audio.tags.get(artist_key) if audio.tags is not None else None
             title = audio.tags.get(title_key) if audio.tags is not None else None
+            raw_id3 = None
             if ext == '.mp3':
                 tags = AudioTags(
                     str(artist) if artist else '', str(title) if title else ''
                 )
+                if isinstance(source, Path):
+                    with source.open('rb') as stream:
+                        raw_id3 = id3_tag_digest(stream)
+                else:
+                    raw_id3 = id3_tag_digest(source)
             else:
                 tags = AudioTags(
                     str(artist[0]) if artist else '', str(title[0]) if title else ''
@@ -255,6 +283,13 @@ class TagRepository:
                     _positive(getattr(info, 'sample_rate', None)),
                     _positive(getattr(info, 'channels', None)),
                     _positive(getattr(info, 'bits_per_sample', None)),
+                ),
+                fields=(
+                    _tag_value(dict(audio.tags.items()))
+                    if audio.tags is not None
+                    else None,
+                    tuple(getattr(audio.tags, 'unknown_frames', ())),
+                    raw_id3,
                 ),
             )
         except (MutagenError, OSError, ValueError) as exc:
@@ -288,25 +323,30 @@ class TagRepository:
             audio = parser(path)
             tags = audio.tags
             values: dict[str, Any] = dict(tags.items()) if tags is not None else {}
+            tails = []
             for key, proposed in ((artist_key, artist), (title_key, title)):
                 if proposed is None:
                     continue
-                if result:
-                    value = values.get(key)
-                    if path.suffix.lower() == '.mp3':
-                        actual = getattr(value, 'text', None)
-                    else:
-                        actual = (
-                            [str(item) for item in value] if value is not None else None
-                        )
-                    if actual != [proposed]:
-                        raise OSError(f'записанное поле {key} отличается')
-                values.pop(key, None)
+                value = values.pop(key, None)
+                items = self._text_items(path, key, value)
+                if result and (not items or str(items[0]) != proposed):
+                    raise OSError(f'записанное поле {key} отличается')
+                tails.append(_tag_value(items[1:]))
             pictures = [picture.write() for picture in getattr(audio, 'pictures', [])]
             unknown = tuple(getattr(tags, 'unknown_frames', ()))
-            return _tag_value(values), tuple(pictures), unknown
+            return _tag_value(values), tuple(pictures), unknown, tuple(tails)
         except (MutagenError, ValueError) as exc:
             raise OSError('не удалось перечитать теги для проверки') from exc
+
+    @staticmethod
+    def _text_items(path: Path, key: str, value: Any) -> list[Any]:
+        if value is None:
+            return []
+        if path.suffix.lower() == '.mp3':
+            if len(value.text) > 1:
+                raise OSError(f'несколько значений поля {key} ID3: выбор неоднозначен')
+            return list(value.text)
+        return list(value)
 
     def save_work_tags(
         self, path: Path, stream: BinaryIO, artist: str | None, title: str | None
@@ -325,8 +365,17 @@ class TagRepository:
                 (title_key, title, TIT2),
             ):
                 if value is not None:
+                    items = self._text_items(path, key, audio.tags.get(key))
+                    if (
+                        items
+                        and isinstance(items[0], ASFBaseAttribute)
+                        and (items[0].language or items[0].stream)
+                    ):
+                        raise OSError(f'поле {key} привязано к языку или потоку ASF')
                     audio.tags[key] = (
-                        frame(encoding=3, text=[value]) if parser is MP3 else [value]
+                        frame(encoding=3, text=[value])
+                        if parser is MP3
+                        else [value, *items[1:]]
                     )
             stream.seek(0)
             audio.save(stream)

@@ -13,14 +13,15 @@ from typing import BinaryIO, Never
 from unittest.mock import patch
 
 import pytest
-from mutagen.id3 import ID3, TALB
+from mutagen.flac import FLAC
+from mutagen.id3 import ID3, TALB, TIT2, TPE1
 
 import tag_publication
 from audio_verification import container_signature, find_ffprobe
 from context import SessionContext
 from file_operations import FileExecutor
 from file_state import OperationStatus, inspect_file
-from id3v23 import preserved_frames, write_text
+from id3v23 import preserved_frames, preserved_v24_repeated_frames, write_text
 from recovery import recover_renames
 from recovery_store import DIRECTORY_NAME, RecoveryStore
 from tag_repository import AudioTags, TagRepository
@@ -241,6 +242,108 @@ def test_v23_reports_id_of_flagged_frame_without_editing() -> None:
     assert stream.getvalue() == original
 
 
+@pytest.mark.parametrize('version', [3, 4])
+def test_repeated_id3_artist_frames_are_not_collapsed(version: int) -> None:
+    frames = b'TPE1\0\0\0\x02\0\0\0A' * 2
+    original = b'ID3' + bytes((version, 0, 0, 0, 0, 0, len(frames))) + frames
+    stream = io.BytesIO(original)
+    with pytest.raises(OSError, match='TPE1'):
+        if version == 3:
+            write_text(stream, 'New', None)
+        else:
+            preserved_v24_repeated_frames(stream)
+    assert stream.getvalue() == original
+
+
+@pytest.mark.parametrize('version', [3, 4])
+def test_id3_multiple_values_refuse_ambiguous_edit(
+    tmp_path: Path, version: int
+) -> None:
+    source = write_mp3(tmp_path / 'track.mp3')
+    # ID3v2.3 can contain NUL-separated values in existing files.
+    frames = b'TPE1\0\0\0\x05\0\0\0A\0B\0'
+    original = (
+        b'ID3'
+        + bytes((version, 0, 0, 0, 0, 0, len(frames)))
+        + frames
+        + source.read_bytes()
+    )
+    source.write_bytes(original)
+    repo = TagRepository()
+    with pytest.raises(OSError, match='TPE1'):
+        repo.tag_snapshot(source, 'New', None)
+    assert source.read_bytes() == original
+
+
+@windows
+@pytest.mark.parametrize(('deep', 'version'), [(False, 4), (True, 4), (True, 3)])
+def test_id3_publication_leaves_ambiguous_artist_untouched(
+    tmp_path: Path, deep: bool, version: int
+) -> None:
+    source = tmp_path / 'Track.mp3'
+    synthetic_audio(source)
+    tags = ID3(source)
+    tags.add(TPE1(encoding=1, text=['Artist', 'Guest']))
+    tags.save(source, v2_version=version, v23_sep=None)
+    original = source.read_bytes()
+    store = RecoveryStore(tmp_path)
+    ctx = SessionContext(False, False, target_dir=tmp_path, recovery=store, deep=deep)
+    ctx.registry.register(source, identity=inspect_file(source))
+    with store.session():
+        result = FileExecutor().write_tags(
+            source, 'New artist', 'Old', ctx, TagRepository(), Interactor()
+        )
+        assert result.status is OperationStatus.ERROR
+        assert 'TPE1' in result.reason
+        assert not store.records()
+    assert source.read_bytes() == original
+
+
+@windows
+def test_v24_publication_refuses_collapsed_non_target_frames(tmp_path: Path) -> None:
+    source = tmp_path / 'Track.mp3'
+    synthetic_audio(source)
+    ID3(source).save(source, v2_version=4, padding=lambda _: 0)
+    data = source.read_bytes()
+    frames = b'TXXX\0\0\0\x04\0\0\0x\0y' * 2
+    size = int.from_bytes(data[6:10], 'big') + len(frames)
+    assert size < 128
+    original = data[:9] + bytes([size]) + frames + data[10:]
+    source.write_bytes(original)
+    store = RecoveryStore(tmp_path)
+    ctx = SessionContext(False, False, target_dir=tmp_path, recovery=store)
+    ctx.registry.register(source, identity=inspect_file(source))
+    with store.session():
+        result = FileExecutor().write_tags(
+            source, 'Artist', 'New title', ctx, TagRepository(), Interactor()
+        )
+        assert result.status is OperationStatus.ERROR
+        assert 'повторяющиеся фреймы' in result.reason
+        assert not store.records()
+    assert source.read_bytes() == original
+
+
+def test_flac_work_copy_keeps_additional_values_and_checks_them(tmp_path: Path) -> None:
+    path = tmp_path / 'Track.flac'
+    synthetic_audio(path, codec='flac')
+    audio = FLAC(path)
+    audio['artist'] = ['Lead', 'Guest', 'Guest']
+    audio['title'] = ['Old', 'Alternative']
+    audio.save()
+    repo = TagRepository()
+    for artist in ('First', 'Second'):
+        before = repo.tag_snapshot(path, artist, 'New')
+        with path.open('r+b') as stream:
+            repo.save_work_tags(path, stream, artist, 'New')
+        assert repo.tag_snapshot(path, artist, 'New', result=True) == before
+        audio = FLAC(path)
+        assert audio['artist'] == [artist, 'Guest', 'Guest']
+        assert audio['title'] == ['New', 'Alternative']
+    audio['artist'] = ['Second', 'Guest']
+    audio.save()
+    assert repo.tag_snapshot(path, 'Second', 'New', result=True) != before
+
+
 @pytest.mark.parametrize('has_v23', [False, True])
 def test_v23_updates_v1_without_changing_mpeg(tmp_path: Path, has_v23: bool) -> None:
     source = write_mp3(tmp_path / 'track.mp3')
@@ -333,12 +436,22 @@ def test_format_writes_through_executor(
     ctx = SessionContext(False, False, target_dir=tmp_path, recovery=store)
     record = ctx.registry.register(path, identity=inspect_file(path))
     executor, repo, ui = FileExecutor(), TagRepository(), Interactor()
+    parser, _, title_key = repo._tag_parser(path)
+    if extension != 'wma':
+        audio = parser(path)
+        assert audio.tags is not None
+        audio.tags[title_key] = ['Old', 'Alternative']
+        audio.save()
     with store.session():
         for title in ('First', 'Second'):
             assert executor.write_tags(
                 path, 'Artist', title, ctx, repo, ui
             ).is_confirmed_change, ui.messages
             assert repo.get_tags(path).tags == AudioTags('Artist', title)
+            if extension != 'wma':
+                tags = parser(path).tags
+                assert tags is not None
+                assert tags[title_key] == [title, 'Alternative']
             assert ctx.registry.id_for(path) == record.id
             assert not store.records()
 
@@ -528,7 +641,7 @@ def stop_worker(root: Path, point: str) -> None:
             None,
             'New',
             target=final if v23 else None,
-            expected_tags=AudioTags('Artist', 'Old') if v23 else None,
+            expected=TagRepository().get_tags(source),
         )
 
 
@@ -751,15 +864,84 @@ def test_ntfs_refuses_alternate_stream(tmp_path: Path) -> None:
 
 
 @windows
+@pytest.mark.parametrize(
+    ('deep', 'extension'), [(False, 'flac'), (True, 'flac'), (True, 'mp3')]
+)
+def test_external_edit_before_guard_preserves_file_and_requires_fresh_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deep: bool, extension: str
+) -> None:
+    source = tmp_path / f'Track.{extension}'
+    mp3 = extension == 'mp3'
+    synthetic_audio(source, codec='libmp3lame' if mp3 else 'flac')
+    if mp3:
+        ID3(source).save(source, v2_version=3)
+    repo, ui = TagRepository(), Interactor()
+    store = RecoveryStore(tmp_path)
+    executor = FileExecutor()
+    expected = repo.get_tags(source)
+    original_guard = tag_publication.guarded_file
+    edited = b''
+
+    @contextmanager
+    def guard(
+        path: Path, *, delete: bool = False, write: bool = False
+    ) -> Iterator[tuple[int, BinaryIO]]:
+        nonlocal edited
+        if path == source and not edited:
+            if mp3:
+                tags = ID3(source)
+                tags.add(TIT2(encoding=1, text='External title'))
+                tags.save(source, v2_version=3)
+            else:
+                audio = FLAC(source)
+                audio['artist'] = ['Artist', 'External guest']
+                audio['title'] = ['External title']
+                audio.save()
+            edited = source.read_bytes()
+        with original_guard(path, delete=delete, write=write) as opened:
+            yield opened
+
+    monkeypatch.setattr(tag_publication, 'guarded_file', guard)
+    with store.session():
+        for _ in range(2):
+            ctx = SessionContext(
+                False, False, target_dir=tmp_path, recovery=store, deep=deep
+            )
+            ctx.registry.register(source, identity=inspect_file(source))
+            result = executor.write_tags(
+                source, 'New artist', 'Old', ctx, repo, ui, expected=expected
+            )
+            assert result.status is OperationStatus.ERROR
+            assert 'изменились после выбора' in result.reason
+            assert source.read_bytes() == edited
+            assert not store.records()
+        fresh = repo.get_tags(source)
+        ctx = SessionContext(
+            False, False, target_dir=tmp_path, recovery=store, deep=deep
+        )
+        ctx.registry.register(source, identity=inspect_file(source))
+        result = executor.write_tags(
+            source, 'New artist', 'External title', ctx, repo, ui, expected=fresh
+        )
+        assert result.is_confirmed_change, result.reason
+        assert repo.get_tags(source).tags == AudioTags('New artist', 'External title')
+        if not mp3:
+            assert FLAC(source)['artist'] == ['New artist', 'External guest']
+
+
+@windows
+@pytest.mark.parametrize(('deep', 'v23'), [(False, False), (True, False), (True, True)])
 def test_external_edit_before_publication_is_preserved(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deep: bool, v23: bool
 ) -> None:
     source = tmp_path / 'Track.mp3'
     synthetic_audio(source)
+    if v23:
+        ID3(source).save(source, v2_version=3)
     identity = inspect_file(source)
     original = source.read_bytes()
     store = RecoveryStore(tmp_path)
-    ctx = SessionContext(False, False, target_dir=tmp_path, recovery=store)
+    ctx = SessionContext(False, False, target_dir=tmp_path, recovery=store, deep=deep)
     ctx.registry.register(source, identity=identity)
     original_guard = tag_publication.guarded_file
     edited = False
@@ -781,7 +963,9 @@ def test_external_edit_before_publication_is_preserved(
         result = FileExecutor().write_tags(
             source, 'Artist', 'New', ctx, TagRepository(), Interactor()
         )
-        assert result.status is OperationStatus.UNCERTAIN
+        assert result.status is (
+            OperationStatus.ERROR if v23 else OperationStatus.UNCERTAIN
+        )
         assert source.read_bytes() == original + b'external edit'
         assert inspect_file(source) == identity
         assert not list(store.directory.glob('*.original'))

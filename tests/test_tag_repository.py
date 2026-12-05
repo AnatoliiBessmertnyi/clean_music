@@ -1,5 +1,6 @@
 """Чтение синтетических аудиофайлов и срок действия кэша."""
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -92,6 +93,33 @@ def test_external_change_expires_cache(tmp_path: Path) -> None:
     assert repo.get_tags(path).tags == AudioTags('', 'Track')
     path.write_bytes(b'broken')
     assert repo.get_tags(path).status is ReadStatus.ERROR
+
+
+def test_expected_tags_detect_hidden_id3v1_edit_with_restored_mtime(
+    tmp_path: Path,
+) -> None:
+    path = write_mp3(tmp_path / 'track.mp3', artist='Artist', title='Track')
+    with path.open('ab') as stream:
+        stream.write(b'TAG' + b'Track'.ljust(30, b'\0') + bytes(95))
+    repo = TagRepository()
+    expected = repo.get_tags(path)
+    before = path.stat()
+    with path.open('r+b') as stream:
+        stream.seek(-95, os.SEEK_END)
+        stream.write(b'External artist'.ljust(30, b'\0'))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert (
+        repo.read_tags_uncached(path).tags
+        == expected.tags
+        == AudioTags('Artist', 'Track')
+    )
+    edited = path.read_bytes()
+    with (
+        path.open('rb') as stream,
+        pytest.raises(OSError, match='изменились после выбора'),
+    ):
+        repo.require_expected(path, stream, expected)
+    assert path.read_bytes() == edited
 
 
 def test_filling_title_keeps_all_existing_artist_values(tmp_path: Path) -> None:

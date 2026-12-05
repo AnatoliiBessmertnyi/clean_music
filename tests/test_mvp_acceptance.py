@@ -396,6 +396,132 @@ def report_operations(report: str) -> list[dict]:
 
 
 @windows
+@pytest.mark.parametrize('occupied', [False, True])
+def test_deep_formats_feat_in_filename_without_rewriting_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, occupied: bool
+) -> None:
+    root = tmp_path / 'music'
+    root.mkdir()
+    source = write_mp3(
+        root / 'timbaland feat. one republic - apologize.mp3',
+        artist='Timbaland feat. One Republic',
+        title='Apologize',
+    )
+    target = root / 'Timbaland - Apologize (feat. One Republic).mp3'
+    version = write_mp3(
+        root / 'Dash Berlin feat. Emma Hewitt - Waiting (Original Mix).mp3',
+        artist='Dash Berlin feat. Emma Hewitt',
+        title='Waiting (Original Mix)',
+    )
+    if occupied:
+        write_mp3(target, artist='Another artist', title='Another song')
+    source_bytes, version_bytes = source.read_bytes(), version.read_bytes()
+    target_bytes = target.read_bytes() if occupied else source_bytes
+
+    answers = ['deep', 'run', str(root), 'y']
+    if occupied:
+        answers.append('n')
+    _, report = run_cli(tmp_path, monkeypatch, answers)
+    ops = report_operations(report)
+    assert any(
+        op.get('kind') == 'rename'
+        and op.get('target') == str(target)
+        and op.get('result') == ('конфликт' if occupied else 'успех')
+        for op in ops
+    )
+    assert not any(op.get('kind') == 'tags' for op in ops)
+    assert target.read_bytes() == target_bytes
+    assert version.read_bytes() == version_bytes
+    if occupied:
+        assert source.read_bytes() == source_bytes
+    else:
+        assert not source.exists()
+        _, repeat = run_cli(tmp_path, monkeypatch, ['deep', 'run', str(root)])
+        assert not any(
+            op.get('kind') in {'rename', 'tags'} for op in report_operations(repeat)
+        )
+        assert target.read_bytes() == source_bytes
+        assert version.read_bytes() == version_bytes
+
+
+@windows
+@pytest.mark.parametrize('accepted', [False, True])
+@pytest.mark.parametrize(
+    ('source_stem', 'artist', 'title', 'target_stem'),
+    [
+        (
+            'Amy Lee, Dave Eggar - Lockdown (feat. Dave Eggar)',
+            'Amy Lee, Dave Eggar',
+            'Lockdown (feat. Dave Eggar)',
+            'Amy Lee - Lockdown (feat. Dave Eggar)',
+        ),
+        (
+            'Gorillaz feat. Shaun Ryder - DARE',
+            'Gorillaz',
+            'feat. Shaun Ryder - DARE',
+            'Gorillaz - DARE (feat. Shaun Ryder)',
+        ),
+    ],
+)
+def test_deep_asks_before_formatting_confirmed_guest_in_filename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    accepted: bool,
+    source_stem: str,
+    artist: str,
+    title: str,
+    target_stem: str,
+) -> None:
+    root = tmp_path / 'music'
+    root.mkdir()
+    source = write_mp3(root / f'{source_stem}.mp3', artist=artist, title=title)
+    target = root / f'{target_stem}.mp3'
+    original = source.read_bytes()
+
+    _, report = run_cli(
+        tmp_path, monkeypatch, ['deep', 'run', str(root), 'y' if accepted else 'n']
+    )
+    ops = report_operations(report)
+    assert not any(op.get('kind') == 'tags' for op in ops)
+    assert source.exists() is not accepted
+    assert target.exists() is accepted
+    assert (target if accepted else source).read_bytes() == original
+    if accepted:
+        _, repeat = run_cli(tmp_path, monkeypatch, ['deep', 'run', str(root)])
+        assert not any(
+            op.get('kind') in {'rename', 'tags'} for op in report_operations(repeat)
+        )
+        assert target.read_bytes() == original
+
+
+@windows
+@pytest.mark.parametrize('answer', ['', 'y'])
+def test_deep_asks_before_removing_artist_digit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    root = tmp_path / 'music'
+    root.mkdir()
+    source = write_mp3(
+        root / 'Eluveitie1 - A rose for Epona.mp3',
+        artist='Eluveitie',
+        title='A rose for Epona',
+    )
+    target = root / 'Eluveitie - A rose for Epona.mp3'
+    original = source.read_bytes()
+
+    prompts, report = run_cli(tmp_path, monkeypatch, ['deep', 'run', str(root), answer])
+    assert any(
+        'убрать цифру из исполнителя?' in call.args[0]
+        for call in prompts.call_args_list
+    )
+    ops = report_operations(report)
+    assert not any(op.get('kind') == 'tags' for op in ops)
+    assert source.exists() is (answer == '')
+    assert target.exists() is (answer == 'y')
+    assert (target if answer == 'y' else source).read_bytes() == original
+
+
+@windows
 @pytest.mark.parametrize('mode', ['safe', 'deep'])
 def test_rejects_truncation_after_name_normalization(
     tmp_path: Path,

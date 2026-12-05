@@ -2,6 +2,8 @@
 
 import hashlib
 import re
+from collections import Counter
+from collections.abc import Iterable
 from typing import BinaryIO
 
 
@@ -22,6 +24,26 @@ def id3v1_trailer(stream: BinaryIO) -> bytes:
     return b''
 
 
+def id3_tag_digest(stream: BinaryIO) -> bytes:
+    """Фиксирует байты тегов, включая ID3v1, скрытый при чтении ID3v2."""
+    digest = hashlib.sha256()
+    stream.seek(0)
+    header = stream.read(10)
+    if header.startswith(b'ID3') and len(header) == 10:
+        digest.update(header)
+        remaining = 0
+        for byte in header[6:]:
+            remaining = (remaining << 7) | (byte & 127)
+        while remaining:
+            data = stream.read(min(remaining, 1024 * 1024))
+            if not data:
+                break
+            digest.update(data)
+            remaining -= len(data)
+    digest.update(id3v1_trailer(stream))
+    return digest.digest()
+
+
 def updated_trailer(stream: BinaryIO, artist: str | None, title: str | None) -> bytes:
     trailer = bytearray(id3v1_trailer(stream))
     if trailer:
@@ -38,13 +60,17 @@ def updated_trailer(stream: BinaryIO, artist: str | None, title: str | None) -> 
     return bytes(trailer)
 
 
-def _frames(stream: BinaryIO) -> tuple[int, list[tuple[bytes, bytes]]]:
+def _frames(
+    stream: BinaryIO, *, version: int = 3
+) -> tuple[int, list[tuple[bytes, bytes]]]:
     stream.seek(0)
     header = _read(stream, 10)
-    if not header.startswith(b'ID3') and id3v1_trailer(stream):
+    if not header.startswith(b'ID3') and (version == 4 or id3v1_trailer(stream)):
         return -10, []  # Начало аудио совпадает с началом файла.
-    if header[:6] != b'ID3\x03\x00\x00' or any(n >= 128 for n in header[6:]):
-        raise OSError('требуется обычный ID3v2.3 без флагов')
+    if header[:6] != b'ID3' + bytes((version, 0, 0)) or any(
+        n >= 128 for n in header[6:]
+    ):
+        raise OSError(f'требуется обычный ID3v2.{version} без флагов')
     size = 0
     for n in header[6:]:
         size = (size << 7) | n
@@ -54,20 +80,46 @@ def _frames(stream: BinaryIO) -> tuple[int, list[tuple[bytes, bytes]]]:
         prefix = _read(stream, min(remaining, 10))
         if prefix[0] == 0:
             if any(prefix) or any(_read(stream, remaining - len(prefix))):
-                raise OSError('неоднозначный padding ID3v2.3')
+                raise OSError(f'неоднозначный padding ID3v2.{version}')
             break
         if (
             len(prefix) != 10
             or not re.fullmatch(b'[A-Z0-9]{4}', prefix[:4])
-            or prefix[8:] != bytes(2)
+            or (version == 3 and prefix[8:] != bytes(2))
         ):
-            raise OSError(f'неподдерживаемый фрейм ID3v2.3: {prefix[:4]!r}')
+            raise OSError(f'неподдерживаемый фрейм ID3v2.{version}: {prefix[:4]!r}')
         length = int.from_bytes(prefix[4:8], 'big')
+        if version == 4:
+            length = 0
+            for byte in prefix[4:8]:
+                if byte >= 128:
+                    raise OSError('неверная длина фрейма ID3v2.4')
+                length = (length << 7) | byte
         if not 0 < length <= remaining - 10:
-            raise OSError('неверная длина фрейма ID3v2.3')
+            raise OSError(f'неверная длина фрейма ID3v2.{version}')
         frames.append((prefix[:4], prefix + _read(stream, length)))
         remaining -= 10 + length
     return size, frames
+
+
+def preserved_v24_repeated_frames(stream: BinaryIO) -> tuple[bytes, ...]:
+    # Mutagen объединяет повторяющиеся текстовые фреймы по HashKey.
+    _, frames = _frames(stream, version=4)
+    _require_unique(frames, (b'TPE1', b'TIT2'), 4)
+    counts = Counter(name for name, _ in frames)
+    return tuple(
+        sorted(hashlib.sha256(raw).digest() for name, raw in frames if counts[name] > 1)
+    )
+
+
+def _require_unique(
+    frames: list[tuple[bytes, bytes]], keys: Iterable[bytes], version: int
+) -> None:
+    for key in keys:
+        if sum(name == key for name, _ in frames) > 1:
+            raise OSError(
+                f'несколько экземпляров фрейма {key.decode()} ID3v2.{version}'
+            )
 
 
 def preserved_frames(
@@ -78,8 +130,7 @@ def preserved_frames(
     changed = {
         key for key, value in ((b'TPE1', artist), (b'TIT2', title)) if value is not None
     }
-    if any(sum(name == key for name, _ in frames) > 1 for key in changed):
-        raise OSError('несколько экземпляров целевого фрейма ID3v2.3')
+    _require_unique(frames, changed, 3)
     return tuple(
         hashlib.sha256(raw).digest() for name, raw in frames if name not in changed
     )
@@ -107,7 +158,9 @@ def verify_text(stream: BinaryIO, artist: str | None, title: str | None) -> None
 def write_text(stream: BinaryIO, artist: str | None, title: str | None) -> None:
     trailer = updated_trailer(stream, artist, title)
     old_size, frames = _frames(stream)
-    for key, replacement in _text_frames(artist, title):
+    replacements = _text_frames(artist, title)
+    _require_unique(frames, (key for key, _ in replacements), 3)
+    for key, replacement in replacements:
         frames = [(name, raw) for name, raw in frames if name != key]
         frames.append((key, replacement))
     length = sum(len(raw) for _, raw in frames)

@@ -9,13 +9,18 @@ from context import SessionContext
 from file_state import FileRecord, OperationResult, OperationStatus
 from id3v23 import id3v1_trailer, preserved_frames, updated_trailer
 from interactor import UserInteractor
-from naming import remove_junk, split_qualifiers
+from naming import (
+    feat_filename_stems,
+    is_artist_digit_removal,
+    remove_junk,
+    split_qualifiers,
+)
 from parsing import parse_artist_title
 from pipeline_utils import modification_allowed, safe_rename
 from report_events import log_operation
 from tag_ntfs import guarded_file, read_attributes
 from tag_publication import PublicationError, publish_tags, validate_v23_target
-from tag_repository import AudioTags, TagRepository
+from tag_repository import AudioTags, MetadataRead, TagRepository
 
 type RenameFn = Callable[
     [Path, Path, SessionContext, TagRepository, UserInteractor], tuple[str, Path | None]
@@ -60,7 +65,7 @@ class FileExecutor:
         repo: TagRepository,
         interactor: UserInteractor,
         *,
-        expected: AudioTags | None = None,
+        expected: MetadataRead | None = None,
     ) -> OperationResult:
         record = ctx.registry.track(source)
         physical = ctx.registry.physical_path(record)
@@ -69,10 +74,13 @@ class FileExecutor:
                 raise OSError(
                     ctx.get_block_reason(source) or 'нет допуска записи ID3v2.3'
                 )
-            before = repo.get_tags(source).tags
+            metadata = repo.get_tags(source)
+            before = metadata.tags
             if before is None or record.identity is None:
                 raise OSError('не подтверждены теги или идентичность источника')
-            if expected is not None and before != expected:
+            if expected is not None and (
+                metadata != expected or metadata.stamp != expected.stamp
+            ):
                 raise OSError('теги изменились после выбора')
             if before == AudioTags(artist, title):
                 if source.name != target.name:
@@ -120,7 +128,7 @@ class FileExecutor:
                         new_artist,
                         new_title,
                         target=target.absolute(),
-                        expected_tags=before,
+                        expected=metadata,
                     )
                 except PublicationError as exc:
                     if exc.confirmed is None:
@@ -215,9 +223,13 @@ class FileExecutor:
         ctx: SessionContext,
         repo: TagRepository,
         interactor: UserInteractor,
+        *,
+        expected: MetadataRead | None = None,
     ) -> OperationResult:
         if self.is_deep_v23(path, ctx):
-            return self.write_v23(path, path, artist, title, ctx, repo, interactor)
+            return self.write_v23(
+                path, path, artist, title, ctx, repo, interactor, expected=expected
+            )
         record = ctx.registry.track(path)
         current = ctx.present_path(record.id)
         if current is None:
@@ -249,15 +261,22 @@ class FileExecutor:
             )
             return OperationResult(OperationStatus.ERROR, current, reason)
 
+        metadata = expected if expected is not None else repo.get_tags(current)
+
         def publish(
             artist: str | None, title: str | None
         ) -> tuple[OperationStatus, str]:
             return self._publish_tag_change(
-                current, record, artist, title, ctx, repo, interactor
+                current, record, artist, title, ctx, repo, interactor, metadata
             )
 
         result = repo.apply_tags(
-            current, artist, title, simulated=ctx.dry_run, publish=publish
+            current,
+            artist,
+            title,
+            simulated=ctx.dry_run,
+            publish=publish,
+            expected=metadata,
         )
         if result.is_model_change:
             ctx.registry.mark_content_modeled(record.id)
@@ -280,6 +299,7 @@ class FileExecutor:
         ctx: SessionContext,
         repo: TagRepository,
         interactor: UserInteractor,
+        expected: MetadataRead,
     ) -> tuple[OperationStatus, str]:
         try:
             command = find_ffprobe()
@@ -303,6 +323,7 @@ class FileExecutor:
                 artist,
                 title,
                 allow_zone=ctx.deep,
+                expected=expected,
             )
         except PublicationError as exc:
             if exc.confirmed is None:
@@ -332,6 +353,9 @@ class FileExecutor:
         ctx: SessionContext,
         repo: TagRepository,
         interactor: UserInteractor,
+        *,
+        allow_feat_move: bool = False,
+        allow_artist_digit_removal: bool = False,
     ) -> OperationResult:
         registry = ctx.registry
         record = registry.track(old_path.absolute())
@@ -340,9 +364,16 @@ class FileExecutor:
         if str(record.path.absolute()) != str(old_path.absolute()):
             old_path = record.path
         target = new_path.absolute()
-        reason = self.truncation_reason(old_path, target, ctx, interactor)
-        if reason:
-            return OperationResult(OperationStatus.ERROR, old_path, reason)
+        source_tags = parse_artist_title(old_path.stem) if allow_feat_move else None
+        feat_names = feat_filename_stems(*source_tags) if source_tags else None
+        feat_move = feat_names and feat_names[1].casefold() == target.stem.casefold()
+        digit_removal = allow_artist_digit_removal and is_artist_digit_removal(
+            parse_artist_title(old_path.stem), parse_artist_title(target.stem)
+        )
+        if not (ctx.deep and (feat_move or digit_removal)):
+            reason = self.truncation_reason(old_path, target, ctx, interactor)
+            if reason:
+                return OperationResult(OperationStatus.ERROR, old_path, reason)
         status, path = self._rename_fn(old_path, new_path, ctx, repo, interactor)
         try:
             operation_status, default_reason = _RENAME_RESULTS[status]
