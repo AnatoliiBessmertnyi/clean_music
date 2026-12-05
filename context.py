@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -62,6 +62,11 @@ class SessionContext:
     recovery: RecoveryStore | None = None
     ffprobe_missing_reported: bool = False
     deep: bool = False
+    cancellation_checkpoint: Callable[[], None] | None = None
+
+    def check_cancelled(self) -> None:
+        if self.cancellation_checkpoint is not None:
+            self.cancellation_checkpoint()
 
     def file_ids(self, paths: Iterable[Path]) -> list[int]:
         """Фиксирует порядок входных файлов и устраняет повторы по ID."""

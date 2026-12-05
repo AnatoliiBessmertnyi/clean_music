@@ -67,6 +67,7 @@ class FileExecutor:
         *,
         expected: MetadataRead | None = None,
     ) -> OperationResult:
+        ctx.check_cancelled()
         record = ctx.registry.track(source)
         physical = ctx.registry.physical_path(record)
         try:
@@ -98,6 +99,7 @@ class FileExecutor:
             command = find_ffprobe()
             new_artist = artist if before.artist != artist else None
             new_title = title if before.title != title else None
+            ctx.check_cancelled()
             if ctx.dry_run:
                 validate_v23_target(source, target)
                 if (
@@ -226,6 +228,7 @@ class FileExecutor:
         *,
         expected: MetadataRead | None = None,
     ) -> OperationResult:
+        ctx.check_cancelled()
         if self.is_deep_v23(path, ctx):
             return self.write_v23(
                 path, path, artist, title, ctx, repo, interactor, expected=expected
@@ -270,6 +273,7 @@ class FileExecutor:
                 current, record, artist, title, ctx, repo, interactor, metadata
             )
 
+        ctx.check_cancelled()
         result = repo.apply_tags(
             current,
             artist,
@@ -313,6 +317,7 @@ class FileExecutor:
                 OperationStatus.ERROR,
                 'нет блокировки восстановления или идентичности файла',
             )
+        ctx.check_cancelled()
         try:
             identity = publish_tags(
                 ctx.recovery,
@@ -357,6 +362,7 @@ class FileExecutor:
         allow_feat_move: bool = False,
         allow_artist_digit_removal: bool = False,
     ) -> OperationResult:
+        ctx.check_cancelled()
         registry = ctx.registry
         record = registry.track(old_path.absolute())
         if not record.present:

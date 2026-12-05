@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 
+from cleanup_interaction import ask_cleanup, numbered_options
 from config import FEAT_VARIANTS_PATTERN, INVALID_FILENAME_CHARS, LEADING_TRACK_PATTERN
 from context import SessionContext
 from duplicate_analysis import (
@@ -27,7 +28,7 @@ from file_state import (
     inspect_file,
     regular_file_info,
 )
-from interactor import UserInteractor, prompt_command
+from interactor import UserInteractor
 from parsing import parse_artist_title
 from recovery import begin_rename, recover_renames, settle_rename
 from recovery_store import RecoveryStore
@@ -36,7 +37,11 @@ from tag_repository import MetadataRead, TagRepository
 
 
 def select_indices(
-    items: list[str], description: str, interactor: UserInteractor
+    items: list[str],
+    description: str,
+    interactor: UserInteractor,
+    *,
+    paths: tuple[Path, ...] = (),
 ) -> list[int]:
     """Показывает нумерованный список и возвращает индексы выбранных элементов."""
     interactor.display(f'\n{description}:')
@@ -47,7 +52,15 @@ def select_indices(
         '(Enter - применить ко всем / номера через пробел или запятую - '
         'ИСКЛЮЧИТЬ из обработки / n - отменить все): '
     )
-    choice = prompt_command(interactor, prompt)
+    choice = ask_cleanup(
+        interactor,
+        prompt,
+        kind='batch_selection',
+        options=numbered_options(items),
+        paths=paths,
+        input_kind='exclude',
+        description=description,
+    )
 
     if not choice or choice in ('y', 'yes', 'д', 'да'):
         return list(range(len(items)))
@@ -206,6 +219,7 @@ def safe_rename(
     interactor: UserInteractor,
 ) -> tuple[str, Path | None]:
     """Один Windows rename без replace, удаления и временных путей."""
+    ctx.check_cancelled()
     if not _rename_source_allowed(old_path, new_path, ctx, interactor):
         return 'skipped', None
     if ctx.is_path_blocked(new_path):
@@ -283,6 +297,7 @@ def safe_rename(
         if not _rename_source_allowed(old_path, new_path, ctx, interactor):
             return 'skipped', None
         if ctx.dry_run:
+            ctx.check_cancelled()
             simulate_rename(old_path, new_path, repo, interactor)
             return 'planned', new_path
         identity = ctx.registry.track(old_path).identity
@@ -296,6 +311,7 @@ def safe_rename(
         )
         return 'skipped', None
 
+    ctx.check_cancelled()
     if ctx.recovery is not None:
         return _execute_rename(
             old_path, new_path, identity, ctx.recovery, ctx, repo, interactor
@@ -304,6 +320,7 @@ def safe_rename(
         store = RecoveryStore(old_path.absolute().parent)
         with store.session():
             recover_renames(store, ctx, interactor)
+            ctx.check_cancelled()
             return _execute_rename(
                 old_path, new_path, identity, store, ctx, repo, interactor
             )
@@ -323,6 +340,7 @@ def _execute_rename(
     repo: TagRepository,
     interactor: UserInteractor,
 ) -> tuple[str, Path | None]:
+    ctx.check_cancelled()
     if ctx.is_path_blocked(old_path) or ctx.is_path_blocked(new_path):
         return 'skipped', None
     try:
@@ -599,7 +617,16 @@ def sanitize_filename_interactive(
             f"  [Подсказка: вы уже {count} раз выбрали этот вариант. Нажмите 'a', чтобы запомнить.]"
         )
 
-    choice = prompt_command(interactor, '  Выберите вариант [1]: ', default='1')
+    choice = ask_cleanup(
+        interactor,
+        '  Выберите вариант [1]: ',
+        kind='sanitize_filename',
+        default='1',
+        options=(
+            *numbered_options(label for label, _ in options),
+            ('a', f"Запомнить вариант 1 для символов '{chars_str}'"),
+        ),
+    )
 
     if choice == 'a':
         ctx.remembered_choices[chars_key] = 0
@@ -617,7 +644,12 @@ def sanitize_filename_interactive(
         if 0 <= idx < len(options):
             _, value = options[idx]
             if value == 'manual':
-                custom = interactor.prompt('  Введите имя (без расширения): ').strip()
+                custom = ask_cleanup(
+                    interactor,
+                    '  Введите имя (без расширения): ',
+                    kind='filename',
+                    input_kind='text',
+                ).strip()
                 if not custom:
                     return 'SKIP'
                 if INVALID_FILENAME_CHARS.search(custom):
@@ -771,10 +803,19 @@ def _apply_copy_decisions(
             yield copies[0], OperationStatus.ERROR, reason
         elif ctx.dry_run:
             for copy in copies:
+                ctx.check_cancelled()
                 yield copy, OperationStatus.SIMULATED, 'план удаления точной копии'
         else:
             with closing(
-                remove_exact_copies(group, winner, copies, expected, ctx.registry, repo)
+                remove_exact_copies(
+                    group,
+                    winner,
+                    copies,
+                    expected,
+                    ctx.registry,
+                    repo,
+                    check_cancelled=ctx.check_cancelled,
+                )
             ) as execution:
                 yield from execution
 
