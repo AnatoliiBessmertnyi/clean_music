@@ -25,7 +25,7 @@ from pipeline_utils import windows_local_ntfs
 from recovery import recover_renames
 from recovery_store import RecoveryStore
 from report_events import log_operation
-from run_report import RunReport
+from run_report import FileChange, RunReport
 from stages import (
     ArtistNormalizationStage,
     DuplicateResolutionStage,
@@ -48,6 +48,7 @@ class CleanupResult:
     status: CleanupStatus
     report_path: Path | None
     verification_complete: bool
+    changes: tuple[FileChange, ...] = ()
 
 
 class CleanupReportUnavailableError(OSError):
@@ -109,7 +110,9 @@ def run_cleanup(
         except CleanupReportUnavailableError as exc:
             interactor.display_error(f'{REPORT_START_ERROR}: {exc}')
             return CleanupResult('report_unavailable', None, False)
-    return CleanupResult(status, report.path, report.verification_complete)
+    return CleanupResult(
+        status, report.path, report.verification_complete, tuple(report.changes)
+    )
 
 
 def execute_cleanup(

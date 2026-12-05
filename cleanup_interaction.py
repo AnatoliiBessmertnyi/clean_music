@@ -7,7 +7,7 @@ from threading import Event
 from typing import Literal
 
 from interactor import UserInteractor
-from report_events import Operation
+from report_events import Operation, log_operation
 
 
 class CleanupCancelledError(Exception):
@@ -100,6 +100,12 @@ def ask_cleanup(
         if isinstance(value, tuple):
             if input_kind != 'exclude':
                 raise ValueError('Multiple answers require a batch question')
+            if len(paths) == len(options):
+                for path, (identifier, _) in zip(paths, options, strict=True):
+                    if identifier in value:
+                        log_operation(
+                            'selection', path, 'пропуск', 'исключён в диалоге'
+                        )
             value = ' '.join(value)
         answer_text = value.strip() or default
     else:
