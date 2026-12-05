@@ -229,11 +229,11 @@ ALAC, видео и несколько дорожек, фрагментиров�
 
 ## Предпросмотр в окне Windows
 
-После установки окружения проекта в PowerShell выполните:
+Установите окружение проекта по инструкции для Windows выше. В PowerShell
+запустите окно через то же окружение:
 
 ```powershell
-& $uv pip install --python "$env:UV_PROJECT_ENVIRONMENT\Scripts\python.exe" PySide6-Essentials
-& "$env:UV_PROJECT_ENVIRONMENT\Scripts\python.exe" -m cleanup_gui
+& $uv run --locked python -m cleanup_gui
 ```
 
 Выберите локальную папку NTFS и нажмите «Предпросмотр (dry-run)».
