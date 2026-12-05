@@ -4,8 +4,8 @@ import ntpath
 import os
 import stat
 import tempfile
-from collections.abc import Iterator
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -33,6 +33,20 @@ from tag_repository import transfer_export_metadata
 
 class ExportConflictError(FileExistsError):
     """Имя назначения занято."""
+
+
+class ExportDestinationError(OSError):
+    """Запись в назначение или доступ к нему потеряны."""
+
+
+@contextmanager
+def _destination_operation() -> Iterator[None]:
+    try:
+        yield
+    except ExportConflictError:
+        raise
+    except OSError as exc:
+        raise ExportDestinationError(str(exc)) from exc
 
 
 def _check_components(path: Path) -> None:
@@ -69,14 +83,18 @@ def validate_export_roots(source: Path, destination: Path) -> tuple[Path, Path]:
     """Проверяет корни и возвращает абсолютные пути без создания каталогов."""
     source, destination = _absolute_root(source), _absolute_root(destination)
     check_directory(source)
-    existing = _existing_destination(destination)
     # Сравнение идентификаторов учитывает короткие имена и другие алиасы тома.
     source_info = source.stat()
-    existing_info = existing.stat()
-    if any(
-        os.path.samestat(source_info, path.stat())
-        for path in (existing, *existing.parents)
-    ) or (
+    with _destination_operation():
+        existing = _existing_destination(destination)
+        existing_info = existing.stat()
+        inside_source = any(
+            os.path.samestat(source_info, path.stat())
+            for path in (existing, *existing.parents)
+        )
+        if not windows_local_ntfs(existing):
+            raise OSError('для назначения требуется локальный NTFS в Windows')
+    if inside_source or (
         existing == destination
         and any(
             os.path.samestat(existing_info, path.stat())
@@ -84,12 +102,15 @@ def validate_export_roots(source: Path, destination: Path) -> tuple[Path, Path]:
         )
     ):
         raise OSError('корни экспорта должны быть раздельными и невложенными')
-    if not windows_local_ntfs(existing):
-        raise OSError('для назначения требуется локальный NTFS в Windows')
     return source, destination
 
 
-def iter_export_mp3s(source: Path) -> Iterator[Path]:
+def iter_export_mp3s(
+    source: Path,
+    *,
+    on_skip: Callable[[Path, str], None] | None = None,
+    on_error: Callable[[Path, OSError], None] | None = None,
+) -> Iterator[Path]:
     """Возвращает относительные пути обычных MP3 из дерева источника."""
     source = _absolute_root(source)
     directories = [source]
@@ -101,16 +122,23 @@ def iter_export_mp3s(source: Path) -> Iterator[Path]:
                 path = Path(entry.path)
                 try:
                     info = entry_info(path)
-                except (FileNotFoundError, ReparsePointError):
+                except (FileNotFoundError, ReparsePointError) as exc:
+                    if on_skip is not None and path.suffix.lower() == '.mp3':
+                        on_skip(path.relative_to(source), str(exc))
+                    continue
+                except OSError as exc:
+                    if on_error is None or path.suffix.lower() != '.mp3':
+                        raise
+                    on_error(path.relative_to(source), exc)
                     continue
                 if stat.S_ISDIR(info.st_mode):
                     directories.append(path)
-                elif (
-                    stat.S_ISREG(info.st_mode)
-                    and info.st_nlink == 1
-                    and path.suffix.lower() == '.mp3'
-                ):
-                    files.append(path.relative_to(source))
+                elif path.suffix.lower() == '.mp3':
+                    relative = path.relative_to(source)
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        files.append(relative)
+                    elif on_skip is not None:
+                        on_skip(relative, 'требуется обычный файл с одной ссылкой')
         yield from files
 
 
@@ -124,7 +152,18 @@ def _create_parents(anchor: Path, directory: Path) -> None:
         with guarded_directory(anchor), suppress(FileExistsError):
             anchor /= part
             anchor.mkdir()
+        if not stat.S_ISDIR(entry_info(anchor).st_mode):
+            raise ExportConflictError(f'путь назначения занят: {anchor}')
         check_directory(anchor)
+
+
+@contextmanager
+def guarded_export_destination(source: Path, destination: Path) -> Iterator[None]:
+    """Создаёт каталог отчёта, проверяет корни и удерживает назначение."""
+    _create_parents(_existing_destination(destination), destination)
+    with guarded_directory(destination):
+        validate_export_roots(source, destination)
+        yield
 
 
 def _clean_work(path: Path, identity: FileIdentity) -> None:
@@ -136,18 +175,29 @@ def _clean_work(path: Path, identity: FileIdentity) -> None:
 
 
 def _publish(source: Path, target: Path) -> NormalizedMP3:
-    descriptor, name = tempfile.mkstemp(
-        dir=target.parent, prefix='.clean-music-export-', suffix='.tmp'
-    )
+    with _destination_operation():
+        descriptor, name = tempfile.mkstemp(
+            dir=target.parent, prefix='.clean-music-export-', suffix='.tmp'
+        )
     work = Path(name)
     with os.fdopen(descriptor, 'wb') as stream:
         info = os.fstat(stream.fileno())
     identity = info.st_dev, info.st_ino
     try:
-        with guard_work_name(work, identity):
-            result = normalize_mp3_into(source, work)
-            transfer_export_metadata(source, work)
-        with guarded_file(work, delete=True, write=True) as (handle, stream):
+        with ExitStack() as stack:
+            with _destination_operation():
+                stack.enter_context(guard_work_name(work, identity))
+            try:
+                result = normalize_mp3_into(source, work)
+                transfer_export_metadata(source, work)
+            except PermissionError as exc:
+                if exc.filename and Path(exc.filename) == source:
+                    raise
+                raise ExportDestinationError(str(exc)) from exc
+        with (
+            _destination_operation(),
+            guarded_file(work, delete=True, write=True) as (handle, stream),
+        ):
             info = os.fstat(stream.fileno())
             if (info.st_dev, info.st_ino) != identity:
                 raise OSError('рабочий файл подменён')
@@ -185,12 +235,12 @@ def publish_export_mp3(
         raise OSError(f'недопустимый относительный путь MP3: {relative}')
     source, destination = validate_export_roots(source, destination)
     original, target = source / relative, destination / relative
-    with guarded_directory(original.parent):
+    with guarded_directory(original.parent), ExitStack() as stack:
         inspect_file(original)
-        _create_parents(_existing_destination(destination), target.parent)
-        with guarded_directory(target.parent):
-            # Повторная сверка под защитой каталогов перед любой записью файла.
+        with _destination_operation():
+            _create_parents(_existing_destination(destination), target.parent)
+            stack.enter_context(guarded_directory(target.parent))
             validate_export_roots(source, destination)
             _require_free(target)
-            with guarded_file(original):
-                return _publish(original, target)
+        with guarded_file(original):
+            return _publish(original, target)

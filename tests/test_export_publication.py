@@ -62,8 +62,8 @@ def test_requires_ntfs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_recursive_real_export(roots: tuple[Path, Path]) -> None:
     ffmpeg = find_ffmpeg_tool('ffmpeg')
-    if ffmpeg is None:
-        pytest.skip('для реального кодирования нужен FFmpeg')
+    if ffmpeg is None or find_ffmpeg_tool('ffprobe') is None:
+        pytest.skip('для реального экспорта нужны ffmpeg и ffprobe')
     source, destination = roots
     relative = Path('Artist/Album/Track.MP3')
     original = source / relative
@@ -217,7 +217,7 @@ def test_error_cleanup_and_restart(
 
     with monkeypatch.context() as patch:
         patch.setattr(export, 'move_open_file', fail)
-        with pytest.raises(PermissionError, match='synthetic failure'):
+        with pytest.raises(export.ExportDestinationError, match='synthetic failure'):
             export.publish_export_mp3(source, destination, relative)
     assert list(destination.iterdir()) == []
     assert _digest(original) == before
