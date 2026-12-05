@@ -16,11 +16,11 @@
 после коммита исходников:
 
 ```powershell
-.\scripts\build-windows.ps1
+uv run --isolated --locked --no-dev --python 3.14 --with pyinstaller==6.22.3 python scripts/build_windows.py
 ```
 
 Скрипт использует Python 3.14 x64, зависимости из `uv.lock` и PyInstaller
-в изолированном окружении uv. Параметр `-Python` позволяет указать точную
+в изолированном окружении uv. Параметр `--python` позволяет указать точную
 версию или путь к совместимому интерпретатору x64. ZIP сохраняется в
 `dist\windows-package`. Имя архива и `REVISION.txt` содержат SHA исходников,
-а скрипт выводит SHA256 архива.
+а скрипт выводит путь к ZIP.
