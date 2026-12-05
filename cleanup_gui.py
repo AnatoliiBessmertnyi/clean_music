@@ -1,4 +1,4 @@
-"""Windows Widgets client for the cleanup preview."""
+"""Windows Widgets client for audio cleanup."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import override
 
 from PySide6.QtCore import (  # type: ignore[import-not-found]
     QAbstractTableModel,
+    QFile,
     QModelIndex,
     QPersistentModelIndex,
     Qt,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
@@ -48,6 +50,7 @@ from cleanup_interaction import Answer, Question, StageEvent
 from cleanup_runner import CleanupResult, run_cleanup
 from preview_results import PreviewRow, preview_rows
 from report_events import Operation
+from run_report import FileChange
 from user_settings import Mode, settings_path
 
 PHASES = {
@@ -56,6 +59,15 @@ PHASES = {
     'processing': 'Обработка',
     'verification': 'Сверка',
 }
+OPERATION_NAMES = {
+    'rename': 'Переименование',
+    'tags': 'Запись тегов',
+    'duplicate_delete': 'Удаление точной копии',
+    'recovery': 'Восстановление',
+    'scan': 'Сканирование',
+    'selection': 'Выбор файлов',
+}
+type ResultRow = PreviewRow | FileChange | Operation
 STYLESHEET = """
 QWidget { background: #1c1e21; color: #f0f0f1; font-size: 15px; }
 QPushButton, QLineEdit { padding: 8px 12px; border: 1px solid #67696d;
@@ -80,9 +92,9 @@ QTableView::item:selected, QListWidget::item:selected {
 class PreviewTable(QAbstractTableModel):
     def __init__(self) -> None:
         super().__init__()
-        self.rows: list[PreviewRow] = []
+        self.rows: list[ResultRow] = []
 
-    def replace_rows(self, rows: list[PreviewRow]) -> None:
+    def replace_rows(self, rows: list[ResultRow]) -> None:
         self.beginResetModel()
         self.rows = rows
         self.endResetModel()
@@ -121,17 +133,24 @@ class PreviewTable(QAbstractTableModel):
         if not index.isValid():
             return None
         row = self.rows[index.row()]
+        path = Path(row.path)
+        status = row.result if isinstance(row, Operation) else row.status
         if role == Qt.ItemDataRole.DisplayRole:
-            return row.path.name if index.column() == 0 else row.status
+            return path.name if index.column() == 0 else status
         if role == Qt.ItemDataRole.ToolTipRole:
+            if index.column() == 0:
+                return str(path)
+            if isinstance(row, Operation):
+                return row.reason
             return (
-                str(row.path)
-                if index.column() == 0
-                else '\n'.join((row.status, *row.notes))
+                '\n'.join((status, *row.notes))
+                if isinstance(row, PreviewRow)
+                else status
             )
         if (
             role == Qt.ItemDataRole.ForegroundRole
             and index.column() == 1
+            and isinstance(row, PreviewRow)
             and row.proposed
         ):
             return QColor('#ffc455')
@@ -139,10 +158,12 @@ class PreviewTable(QAbstractTableModel):
 
 
 class PreviewDialog(QDialog):
-    def __init__(self, question: Question, parent: QWidget) -> None:
+    def __init__(self, question: Question, parent: QWidget, *, dry_run: bool) -> None:
         super().__init__(parent)
         self.question = question
-        self.setWindowTitle('Решение для предпросмотра')
+        self.setWindowTitle(
+            'Решение для предпросмотра' if dry_run else 'Решение для очистки'
+        )
         self.resize(640, 380)
         layout = QVBoxLayout(self)
         message = QLabel(question.message.strip())
@@ -175,7 +196,7 @@ class PreviewDialog(QDialog):
             self.options.setFocus()
         buttons = QDialogButtonBox()
         buttons.addButton('Продолжить', QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton('Отменить прогноз', QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.addButton('Остановить', QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -229,24 +250,33 @@ class PreviewWorker:
                 continue
         return None
 
-    def run(self, directory: Path, mode: Mode) -> None:
+    def run(self, directory: Path, mode: Mode, dry_run: bool) -> None:
         result = None
-        rows: list[PreviewRow] = []
+        rows: list[ResultRow] = []
         try:
             result = run_cleanup(
                 directory,
                 mode=mode,
-                dry_run=True,
+                dry_run=dry_run,
                 interactor=self,
                 report_directory=settings_path().parent / 'logs',
                 cancellation=self.window.cancellation,
                 ask=self.ask,
                 on_event=self.observe,
             )
-            rows = preview_rows(result.changes, self.operations)
+            if dry_run:
+                rows.extend(preview_rows(result.changes, self.operations))
         except Exception as exc:
             self.display_error(str(exc) or type(exc).__name__)
-        self.window.preview_finished.emit(
+        if not dry_run:
+            rows.extend(
+                operation for operation in self.operations if not operation.proposed
+            )
+            if result:
+                rows.extend(
+                    change for change in result.changes if change.status != 'не изменён'
+                )
+        self.window.run_finished.emit(
             result, rows, '\n'.join(dict.fromkeys(self.errors))
         )
 
@@ -254,7 +284,7 @@ class PreviewWorker:
 class PreviewWindow(QMainWindow):
     progress_received = Signal(object)
     question_received = Signal(object, object)
-    preview_finished = Signal(object, object, str)
+    run_finished = Signal(object, object, str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -263,6 +293,8 @@ class PreviewWindow(QMainWindow):
         self.setMinimumSize(820, 560)
         self.cancellation = Event()
         self.running = False
+        self.dry_run = True
+        self.preview_selection: tuple[str, Mode] | None = None
         self.completed_stages = 0
         self.total_stages = 0
         self.report_path: Path | None = None
@@ -299,6 +331,8 @@ class PreviewWindow(QMainWindow):
         self.preview.setEnabled(False)
         self.preview.clicked.connect(self.start_preview)
         controls.addWidget(self.preview)
+        self.directory.textChanged.connect(self.update_apply)
+        self.modes.buttonToggled.connect(self.update_apply)
         layout.addWidget(self.controls)
 
         self.heading = QLabel('Предпросмотр очистки')
@@ -355,15 +389,23 @@ class PreviewWindow(QMainWindow):
         self.open_report.setEnabled(False)
         self.open_report.clicked.connect(self.show_report)
         footer.addWidget(self.open_report)
-        self.stop = QPushButton('Отменить прогноз')
+        self.save_report = QPushButton('Сохранить копию…')
+        self.save_report.setEnabled(False)
+        self.save_report.clicked.connect(self.copy_report)
+        footer.addWidget(self.save_report)
+        self.apply = QPushButton('Применить…')
+        self.apply.setEnabled(False)
+        self.apply.clicked.connect(self.start_apply)
+        footer.addWidget(self.apply)
+        self.stop = QPushButton('Остановить')
         self.stop.setEnabled(False)
-        self.stop.clicked.connect(self.cancel_preview)
+        self.stop.clicked.connect(self.cancel_run)
         footer.addWidget(self.stop)
         layout.addLayout(footer)
 
         self.progress_received.connect(self.show_progress)
         self.question_received.connect(self.show_question)
-        self.preview_finished.connect(self.finish_preview)
+        self.run_finished.connect(self.finish_run)
         self.setStyleSheet(STYLESHEET)
 
     @Slot()
@@ -378,29 +420,69 @@ class PreviewWindow(QMainWindow):
 
     @Slot()
     def start_preview(self) -> None:
-        if self.running or not self.directory.text():
+        self.start_run(dry_run=True)
+
+    def selection(self) -> tuple[str, Mode]:
+        mode: Mode = 'safe' if self.safe.isChecked() else 'deep'
+        return self.directory.text(), mode
+
+    @Slot()
+    def update_apply(self) -> None:
+        self.apply.setEnabled(
+            not self.running and self.preview_selection == self.selection()
+        )
+
+    @Slot()
+    def start_apply(self) -> None:
+        if not self.apply.isEnabled():
             return
+        directory, mode = self.selection()
+        if (
+            mode == 'deep'
+            and QMessageBox.warning(
+                self,
+                'Подтверждение Deep',
+                f'Запустить Deep в папке «{directory}»? Этот запуск может изменить файлы '
+                'и удалить точные копии.',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self.start_run(dry_run=False)
+
+    def start_run(self, *, dry_run: bool) -> None:
+        directory, mode = self.selection()
+        if self.running or not directory:
+            return
+        self.dry_run = dry_run
+        self.preview_selection = None
         self.running = True
+        self.update_apply()
         self.cancellation.clear()
         self.completed_stages = 0
         self.total_stages = 0
         self.controls.setEnabled(False)
         self.stop.setEnabled(True)
         self.open_report.setEnabled(False)
+        self.save_report.setEnabled(False)
         self.report_path = None
         self.model.replace_rows([])
         self.details.clear()
-        self.heading.setText('Предпросмотр выполняется')
+        self.heading.setText(
+            'Предпросмотр выполняется' if dry_run else 'Очистка выполняется'
+        )
         self.summary.clear()
         self.message.clear()
+        self.message.setToolTip('')
         self.show_phase('Проверка папки')
         self.stage.clear()
-        mode: Mode = 'safe' if self.safe.isChecked() else 'deep'
         worker = PreviewWorker(self)
-        Thread(target=worker.run, args=(Path(self.directory.text()), mode)).start()
+        Thread(target=worker.run, args=(Path(directory), mode, dry_run)).start()
 
     def show_phase(self, active: str) -> None:
-        phases = (*PHASES.values(), 'Предпросмотр')
+        phases = (*PHASES.values(), 'Предпросмотр' if self.dry_run else 'Итог')
         self.phases.setText(
             ' &nbsp; → &nbsp; '.join(
                 f'<span style="color: #ffc455">● {phase}</span>'
@@ -427,36 +509,51 @@ class PreviewWindow(QMainWindow):
         if self.cancellation.is_set():
             replies.put_nowait(None)
             return
-        dialog = PreviewDialog(question, self)
+        dialog = PreviewDialog(question, self, dry_run=self.dry_run)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if not accepted:
+            self.cancel_run()
         replies.put_nowait(dialog.answer() if accepted else None)
         dialog.deleteLater()
 
     @Slot()
-    def cancel_preview(self) -> None:
+    def cancel_run(self) -> None:
+        if not self.running:
+            return
         self.cancellation.set()
         self.stop.setEnabled(False)
-        self.message.setText('Останавливаю прогноз и завершаю сверку…')
+        self.heading.setText('Останавливается')
+        self.message.setText('Ожидание безопасной остановки и итоговой сверки…')
 
     @Slot(object, object, str)
-    def finish_preview(
-        self, result: CleanupResult | None, rows: list[PreviewRow], errors: str
+    def finish_run(
+        self, result: CleanupResult | None, rows: list[ResultRow], errors: str
     ) -> None:
         self.running = False
         self.controls.setEnabled(True)
         self.stop.setEnabled(False)
         self.report_path = result.report_path if result else None
         self.open_report.setEnabled(self.report_path is not None)
+        self.save_report.setEnabled(self.report_path is not None)
         status = result.status if result else 'failed'
+        if self.dry_run and status == 'completed':
+            self.preview_selection = self.selection()
+        self.update_apply()
         self.heading.setText(
             {
-                'completed': 'Предпросмотр завершён',
-                'cancelled': 'Предпросмотр отменён',
-                'failed': 'Предпросмотр остановлен',
+                'completed': 'Предпросмотр завершён'
+                if self.dry_run
+                else 'Очистка завершена',
+                'cancelled': 'Предпросмотр отменён'
+                if self.dry_run
+                else 'Очистка отменена',
+                'failed': 'Сбой предпросмотра' if self.dry_run else 'Сбой очистки',
                 'report_unavailable': 'Отчёт недоступен',
             }[status]
         )
-        if status == 'completed':
+        if not self.dry_run:
+            self.show_phase('Итог')
+        elif status == 'completed':
             self.show_phase('Предпросмотр')
         if self.total_stages:
             self.stage.setText(
@@ -464,16 +561,27 @@ class PreviewWindow(QMainWindow):
             )
         else:
             self.stage.clear()
-        if rows or status == 'completed':
+        if self.dry_run and (rows or status == 'completed'):
+            previews = [row for row in rows if isinstance(row, PreviewRow)]
             self.summary.setText(
-                f'Проверено: {len(rows)}   ·   С предложениями: {sum(row.proposed for row in rows)}'
-                f'   ·   Без изменений: {sum(not (row.proposed or row.conflict or row.skipped) for row in rows)}'
-                f'   ·   Конфликты: {sum(row.conflict for row in rows)}'
-                f'   ·   Пропуски: {sum(row.skipped for row in rows)}'
+                f'Проверено: {len(previews)}   ·   С предложениями: {sum(row.proposed for row in previews)}'
+                f'   ·   Без изменений: {sum(not (row.proposed or row.conflict or row.skipped) for row in previews)}'
+                f'   ·   Конфликты: {sum(row.conflict for row in previews)}'
+                f'   ·   Пропуски: {sum(row.skipped for row in previews)}'
             )
-        report_message = 'Прогноз не записывает изменения в коллекцию.'
-        if result and result.report_path and not result.verification_complete:
-            report_message += ' Сверка неполна.'
+        report_message = ''
+        if self.dry_run:
+            report_message = 'Прогноз не записывает изменения в коллекцию.'
+            if result and result.report_path and not result.verification_complete:
+                report_message += ' Сверка неполна.'
+        else:
+            operations = [row for row in rows if isinstance(row, Operation)]
+            self.summary.setText(
+                f'Подтверждённые операции: {sum(row.result == "успех" for row in operations)}'
+                f'   ·   Пропуски: {sum(row.result == "пропуск" for row in operations)}'
+                f'   ·   Конфликты и отказы: {sum(row.result in ("конфликт", "отказ", "блокировка", "неопределённость") for row in operations)}'
+                f'   ·   Сверка: {"полная" if result and result.verification_complete else "неполная"}'
+            )
         if errors:
             self.message.setToolTip(errors)
             report_message += '\n' + errors.splitlines()[0]
@@ -490,6 +598,38 @@ class PreviewWindow(QMainWindow):
             self.details.clear()
             return
         row = self.model.rows[index.row()]
+        if isinstance(row, Operation):
+            operation_details = (
+                OPERATION_NAMES.get(row.kind, row.kind),
+                row.result,
+                row.path,
+                row.target,
+                row.stage,
+                row.reason,
+                f'Исполнитель: {row.artist}' if row.artist is not None else '',
+                f'Название: {row.title}' if row.title is not None else '',
+            )
+            self.details.setHtml(
+                ''.join(
+                    f'<p>{escape(value)}</p>' for value in operation_details if value
+                )
+            )
+            return
+        if isinstance(row, FileChange):
+            before, after = row.before, row.after
+            verification_details = (
+                row.status,
+                f'До: {before.path}' if before else '',
+                f'После: {after.path}' if after else '',
+                *(before.errors if before else ()),
+                *(after.errors if after else ()),
+            )
+            self.details.setHtml(
+                ''.join(
+                    f'<p>{escape(value)}</p>' for value in verification_details if value
+                )
+            )
+            return
         fields = (
             ('Имя файла', row.path.name, row.name),
             ('Исполнитель', row.artist_before, row.artist),
@@ -514,10 +654,29 @@ class PreviewWindow(QMainWindow):
         ):
             self.message.setText(f'Не удалось открыть отчёт: {self.report_path}')
 
+    @Slot()
+    def copy_report(self) -> None:
+        if self.report_path is None:
+            return
+        destination, _ = QFileDialog.getSaveFileName(
+            self,
+            'Сохранить копию отчёта',
+            self.report_path.name,
+            'Журналы (*.log);;Все файлы (*)',
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if destination:
+            report = QFile(str(self.report_path))
+            self.message.setText(
+                f'Копия сохранена: {destination}'
+                if report.copy(destination)
+                else f'Не удалось сохранить копию: {report.errorString()}'
+            )
+
     @override
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.running:
-            self.cancel_preview()
+            self.cancel_run()
             event.ignore()
         else:
             super().closeEvent(event)

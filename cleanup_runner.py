@@ -97,6 +97,7 @@ def run_cleanup(
         interactor, cancellation if cancellation is not None else Event(), ask
     )
     status: CleanupStatus
+    report: RunReport | None = None
     with ExitStack() as recovery_session:
         try:
             with cleanup_report(
@@ -110,6 +111,12 @@ def run_cleanup(
         except CleanupReportUnavailableError as exc:
             interactor.display_error(f'{REPORT_START_ERROR}: {exc}')
             return CleanupResult('report_unavailable', None, False)
+        except Exception as exc:
+            if report is None:
+                raise
+            interactor.display_error(f'Запуск прерван: {exc or type(exc).__name__}')
+            status = 'failed'
+    assert report is not None
     return CleanupResult(
         status, report.path, report.verification_complete, tuple(report.changes)
     )
