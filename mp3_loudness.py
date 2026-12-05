@@ -1,5 +1,6 @@
 """Подготовка временной MP3-копии с проверенной громкостью."""
 
+import errno
 import json
 import math
 import os
@@ -10,7 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from audio_verification import find_ffmpeg_tool
+from audio_verification import find_ffmpeg_tool, find_ffprobe
 
 _TARGET_LUFS = -18.0
 _TOLERANCE_LU = 0.5
@@ -142,6 +143,34 @@ def normalize_mp3(source: Path, work_directory: Path) -> NormalizedMP3:
 
 def normalize_mp3_into(source: Path, path: Path) -> NormalizedMP3:
     """Кодирует и проверяет MP3 в рабочем файле вызывающего кода."""
+    probe = subprocess.run(
+        [
+            find_ffprobe(),
+            '-v',
+            'error',
+            '-protocol_whitelist',
+            'file',
+            '-f',
+            'mp3',
+            '-select_streams',
+            'a',
+            '-show_entries',
+            'stream=codec_name',
+            '-of',
+            'default=noprint_wrappers=1:nokey=1',
+            str(source.absolute()),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding='utf-8',
+        errors='replace',
+        check=False,
+    )
+    if probe.returncode or probe.stderr or probe.stdout.split() != ['mp3']:
+        raise LoudnessError(
+            LoudnessFailure.DAMAGED_MP3,
+            f'ffprobe не подтвердил один аудиопоток MP3. {probe.stderr.strip()}'.rstrip(),
+        )
     ffmpeg, original = _measure_source(source)
     return _encode(ffmpeg, source, path, original)
 
@@ -179,6 +208,16 @@ def _encode(ffmpeg: str, source: Path, path: Path, original: Loudness) -> Normal
             str(path.absolute()),
         )
         if encoded.returncode:
+            diagnostic = encoded.stderr.lower()
+            if 'no space left on device' in diagnostic:
+                raise OSError(errno.ENOSPC, 'Недостаточно места для MP3', path)
+            if (
+                'permission denied' in diagnostic
+                and str(path.absolute()).lower() in diagnostic
+            ):
+                raise PermissionError(
+                    errno.EACCES, 'Нет доступа к рабочей MP3-копии', path
+                )
             raise LoudnessError(
                 LoudnessFailure.UNVERIFIED,
                 f'FFmpeg не смог закодировать MP3: {encoded.stderr}',
