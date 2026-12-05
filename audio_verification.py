@@ -115,6 +115,7 @@ def audio_signature(
             stdout=output,
             stderr=subprocess.PIPE,
             check=False,
+            creationflags=FFMPEG_CREATION_FLAGS,
         )
         if result.returncode or result.stderr:
             raise OSError('ffprobe не смог полностью прочитать аудиопоток')
