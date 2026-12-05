@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+import cleanup_runner
 import main as cli
 import recovery_store
 from context import SessionContext
@@ -302,7 +303,9 @@ def test_cli_stops_before_scan_if_scope_unknown(
         sys, 'argv', ['main.py', '--dry-run'] if dry_run else ['main.py']
     )
     monkeypatch.setattr(
-        cli, 'get_audio_files', lambda *_: pytest.fail('сканирование началось')
+        cleanup_runner,
+        'get_audio_files',
+        lambda *_: pytest.fail('сканирование началось'),
     )
     cli.main()
     after = {path: path.read_bytes() for path in root.rglob('*') if path.is_file()}

@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 from mutagen.id3 import ID3, TALB
 
+import cleanup_runner
 import main as cli
 from audio_verification import audio_signature, find_ffprobe
 from context import SessionContext
@@ -37,9 +38,9 @@ def test_mode_lifecycle(
 ) -> None:
     path = settings_path()
     enter_collection = Mock(return_value=path.parents[2])
-    monkeypatch.setattr(cli, '_process', Mock())
+    monkeypatch.setattr(cleanup_runner, '_process', Mock())
     # Настоящая сессия восстановления работает только во временной папке.
-    monkeypatch.setattr(cli, 'windows_local_ntfs', lambda _: True)
+    monkeypatch.setattr(cleanup_runner, 'windows_local_ntfs', lambda _: True)
     monkeypatch.setattr(cli, 'get_valid_path', enter_collection)
     for answers, starts, preferred in [
         ([''], True, None),
@@ -77,7 +78,7 @@ def test_deep_exit_never_reaches_recovery(
     get_path = Mock(side_effect=AssertionError('collection'))
     store = Mock(side_effect=AssertionError('recovery'))
     monkeypatch.setattr(cli, 'get_valid_path', get_path)
-    monkeypatch.setattr(cli, 'RecoveryStore', store)
+    monkeypatch.setattr(cleanup_runner, 'RecoveryStore', store)
     cli.main()
     assert not get_path.called and not store.called
     assert path.read_bytes() == original
@@ -369,8 +370,12 @@ def test_path_interrupt_precedes_collection_and_save(
     answers: list[str],
 ) -> None:
     cli_prompts.side_effect = [*answers, '   ', interrupt]
-    monkeypatch.setattr(cli, 'find_ffmpeg_tool', Mock(side_effect=AssertionError))
-    monkeypatch.setattr(cli, 'RecoveryStore', Mock(side_effect=AssertionError))
+    monkeypatch.setattr(
+        cleanup_runner, 'find_ffmpeg_tool', Mock(side_effect=AssertionError)
+    )
+    monkeypatch.setattr(
+        cleanup_runner, 'RecoveryStore', Mock(side_effect=AssertionError)
+    )
     cli.main()
     assert not settings_path().exists()
 
@@ -380,6 +385,8 @@ def test_invalid_folder_preserves_preference(
 ) -> None:
     save_mode(settings_path(), 'deep')
     cli_prompts.side_effect = ['2', str(tmp_path / 'missing')]
-    monkeypatch.setattr(cli, 'RecoveryStore', Mock(side_effect=AssertionError))
+    monkeypatch.setattr(
+        cleanup_runner, 'RecoveryStore', Mock(side_effect=AssertionError)
+    )
     cli.main()
     assert load_mode(settings_path()) == 'deep'

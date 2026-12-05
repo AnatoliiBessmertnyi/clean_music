@@ -14,6 +14,7 @@ import main as cli
 from context import SessionContext
 from file_state import OperationStatus, inspect_file
 from interactor import ConsoleInteractor
+from pipeline import AudioProcessingPipeline
 from pipeline_utils import safe_rename
 from run_report import FileSnapshot, RunReport, snapshot_file
 from tag_repository import AudioTags, TagRepository
@@ -276,13 +277,11 @@ def test_cli_failure_still_compares_disk(
     monkeypatch.setattr(cli, '__file__', str(tmp_path / 'main.py'))
     monkeypatch.setattr('builtins.input', Mock(side_effect=['', str(folder)]))
 
-    def interrupted_run(
-        self: cli.AudioProcessingPipeline, **kwargs: object
-    ) -> list[Path]:
+    def interrupted_run(self: AudioProcessingPipeline, **kwargs: object) -> list[Path]:
         assert write_fixture_tags(path, 'Уже записано', 'До прерывания')
         raise failure('test interruption')
 
-    monkeypatch.setattr(cli.AudioProcessingPipeline, 'run', interrupted_run)
+    monkeypatch.setattr(AudioProcessingPipeline, 'run', interrupted_run)
     with pytest.raises(failure):
         cli.main()
     logs = list((tmp_path / 'logs').glob('*.log'))
