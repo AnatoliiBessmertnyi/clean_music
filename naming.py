@@ -298,6 +298,59 @@ def normalize_feat_pair(artist: str, title: str) -> tuple[str, str]:
     return base_artist, title
 
 
+def is_artist_digit_removal(
+    source: tuple[str, str] | None, target: tuple[str, str] | None
+) -> bool:
+    if source is None or target is None:
+        return False
+    artist, title = source
+    target_artist, target_title = target
+    return (
+        bool(artist)
+        and artist[-1] in '0123456789'
+        and artist[:-1].casefold() == target_artist.casefold()
+        and title.casefold() == target_title.casefold()
+    )
+
+
+def feat_filename_stems(artist: str, title: str) -> tuple[str, str] | None:
+    """Возвращает исходный и целевой вид имени для явного гостевого кредита."""
+    original = f'{artist} - {title}'
+    if INVALID_FILENAME_CHARS.search(original):
+        return None
+    title_base, qualifiers = split_qualifiers(title)
+    if not title_base.strip() or _BRACKET_CHAR.search(title_base):
+        return None
+    if FEAT_VARIANTS_PATTERN.search(title):
+        primary, separator, guest = (part.strip() for part in artist.partition(','))
+        if (
+            separator
+            and primary
+            and guest
+            and not _BRACKET_CHAR.search(artist)
+            and not FEAT_VARIANTS_PATTERN.search(artist)
+            and ';' not in artist
+            and not FEAT_VARIANTS_PATTERN.search(title_base)
+        ):
+            guest_credits = [
+                group.casefold()
+                for group in qualifiers
+                if FEAT_VARIANTS_PATTERN.search(group)
+            ]
+            if (
+                guest_credits == [f'(feat. {guest.casefold()})']
+                and ',' not in guest
+                and primary.casefold() != guest.casefold()
+            ):
+                return original, f'{primary} - {title}'
+        return None
+    main_artist, title_with_guest = normalize_feat_pair(artist, title)
+    if main_artist == artist or not title_with_guest.startswith(f'{title} (feat. '):
+        return None
+    target = original if qualifiers else f'{main_artist} - {title_with_guest}'
+    return original, target
+
+
 def remove_feat_guests_from_artist(artist: str, title: str) -> str:
     """Удаляет гостей из Artist, если они уже указаны в Title через (feat.)."""
     if _BRACKET_CHAR.search(artist) or _BRACKET_CHAR.search(

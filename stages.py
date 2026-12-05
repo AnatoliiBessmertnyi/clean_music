@@ -14,7 +14,9 @@ from file_state import OperationResult, OperationStatus
 from interactor import UserInteractor, prompt_command
 from naming import (
     build_safe_filename,
+    feat_filename_stems,
     filename_artist,
+    is_artist_digit_removal,
     normalize_artist_separators,
     normalize_dash,
     normalize_feat_pair,
@@ -231,6 +233,25 @@ class TagRenamingStage:
         pending = self._pending_v23.get(path)
         return pending[1] if pending else repo.get_tags(path).complete_tags
 
+    @staticmethod
+    def _deep_feat_target(
+        path: Path, tags: AudioTags, ctx: SessionContext
+    ) -> str | None:
+        if not ctx.deep:
+            return None
+        artist, title = tags.artist, tags.title
+        prefix = FEAT_VARIANTS_PATTERN.match(title)
+        if prefix:
+            guest_and_title = parse_artist_title(title[prefix.end() :])
+            if guest_and_title is None:
+                return None
+            guest, title = guest_and_title
+            artist = f'{artist} feat. {guest}'
+        names = feat_filename_stems(artist, title)
+        if names and path.stem.casefold() in {name.casefold() for name in names}:
+            return f'{names[1]}{path.suffix}'
+        return None
+
     def _stage_tags(
         self,
         path: Path,
@@ -348,6 +369,9 @@ class TagRenamingStage:
             pending = self._pending_v23.get(f)
             tags = pending[1] if pending else metadata.complete_tags
             if not tags:
+                continue
+
+            if self._deep_feat_target(f, tags, ctx) is not None:
                 continue
 
             artist, title = str(tags.artist), str(tags.title)
@@ -499,6 +523,8 @@ class TagRenamingStage:
         punctuation: list[tuple[int, Path, str]] = []
         safe_candidates: list[tuple[int, Path, str]] = []
         mismatch_candidates: list[tuple[Path, str, str]] = []
+        feat_moves: set[Path] = set()
+        digit_removals: set[Path] = set()
         missing: list[Path] = []
 
         for position, f in enumerate(files):
@@ -511,6 +537,13 @@ class TagRenamingStage:
             )
 
             if tags:
+                feat_target = self._deep_feat_target(f, tags, ctx)
+                if feat_target is not None and pending is None:
+                    if feat_target != f.name:
+                        safe_candidates.append((position, f, feat_target))
+                        feat_moves.add(f)
+                    continue
+
                 artist = remove_junk(str(tags.artist))
                 title = remove_junk(str(tags.title))
                 raw_name = f'{filename_artist(artist)} - {title}'
@@ -575,6 +608,23 @@ class TagRenamingStage:
                     if f in self._pending_v23:
                         self._rename(f, f, ctx, repo, interactor)
                     continue
+                if (
+                    ctx.deep
+                    and pending is None
+                    and not ambiguous
+                    and is_artist_digit_removal(
+                        parse_artist_title(f.stem), parse_artist_title(proposed)
+                    )
+                ):
+                    choice = prompt_command(
+                        interactor,
+                        f'{f.name} → {new_name}: убрать цифру из исполнителя? (y/n) [n]: ',
+                        default='n',
+                    )
+                    if choice in ('y', 'yes', 'д', 'да'):
+                        confirmed.append((position, f, new_name))
+                        digit_removals.add(f)
+                    continue
                 if _file_executor.truncation_reason(
                     f, f.with_name(new_name), ctx, interactor
                 ):
@@ -610,7 +660,18 @@ class TagRenamingStage:
 
             for position, old_path, new_name in confirmed:
                 new_path = old_path.with_name(new_name)
-                result = self._rename(old_path, new_path, ctx, repo, interactor)
+                if old_path in feat_moves or old_path in digit_removals:
+                    result = _file_executor.rename(
+                        old_path,
+                        new_path,
+                        ctx,
+                        repo,
+                        interactor,
+                        allow_feat_move=old_path in feat_moves,
+                        allow_artist_digit_removal=old_path in digit_removals,
+                    )
+                else:
+                    result = self._rename(old_path, new_path, ctx, repo, interactor)
 
                 if (
                     result.is_confirmed_change or result.is_model_change
@@ -1215,11 +1276,17 @@ class TagWritingStage:
             new_filename = build_safe_filename(
                 artist, title, f.suffix, source_stem=f.stem
             )
+            target = f.with_name(new_filename)
+            if ctx.deep and _file_executor.truncation_reason(
+                f, target, ctx, interactor
+            ):
+                continue
+
             combined = _file_executor.is_deep_v23(f, ctx)
             if combined:
                 result = _file_executor.write_v23(
                     f,
-                    f.with_name(new_filename),
+                    target,
                     artist,
                     title,
                     ctx,
@@ -1239,9 +1306,7 @@ class TagWritingStage:
                     ctx.increment_stat('renamed_by_tags')
                     renamed_count += 1
                     continue
-                renamed = _file_executor.rename(
-                    f, f.with_name(new_filename), ctx, repo, interactor
-                )
+                renamed = _file_executor.rename(f, target, ctx, repo, interactor)
                 if renamed.is_confirmed_change or renamed.is_model_change:
                     ctx.increment_stat('renamed_by_tags')
                     renamed_count += 1

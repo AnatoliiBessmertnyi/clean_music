@@ -9,7 +9,12 @@ from context import SessionContext
 from file_state import FileRecord, OperationResult, OperationStatus
 from id3v23 import id3v1_trailer, preserved_frames, updated_trailer
 from interactor import UserInteractor
-from naming import remove_junk, split_qualifiers
+from naming import (
+    feat_filename_stems,
+    is_artist_digit_removal,
+    remove_junk,
+    split_qualifiers,
+)
 from parsing import parse_artist_title
 from pipeline_utils import modification_allowed, safe_rename
 from report_events import log_operation
@@ -348,6 +353,9 @@ class FileExecutor:
         ctx: SessionContext,
         repo: TagRepository,
         interactor: UserInteractor,
+        *,
+        allow_feat_move: bool = False,
+        allow_artist_digit_removal: bool = False,
     ) -> OperationResult:
         registry = ctx.registry
         record = registry.track(old_path.absolute())
@@ -356,9 +364,16 @@ class FileExecutor:
         if str(record.path.absolute()) != str(old_path.absolute()):
             old_path = record.path
         target = new_path.absolute()
-        reason = self.truncation_reason(old_path, target, ctx, interactor)
-        if reason:
-            return OperationResult(OperationStatus.ERROR, old_path, reason)
+        source_tags = parse_artist_title(old_path.stem) if allow_feat_move else None
+        feat_names = feat_filename_stems(*source_tags) if source_tags else None
+        feat_move = feat_names and feat_names[1].casefold() == target.stem.casefold()
+        digit_removal = allow_artist_digit_removal and is_artist_digit_removal(
+            parse_artist_title(old_path.stem), parse_artist_title(target.stem)
+        )
+        if not (ctx.deep and (feat_move or digit_removal)):
+            reason = self.truncation_reason(old_path, target, ctx, interactor)
+            if reason:
+                return OperationResult(OperationStatus.ERROR, old_path, reason)
         status, path = self._rename_fn(old_path, new_path, ctx, repo, interactor)
         try:
             operation_status, default_reason = _RENAME_RESULTS[status]

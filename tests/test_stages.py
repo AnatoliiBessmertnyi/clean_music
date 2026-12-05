@@ -130,6 +130,29 @@ def test_tag_writing_skips_unreadable_file(
     assert source.read_bytes() == b'corrupt'
 
 
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_deep_tag_writing_skips_tags_when_rename_would_truncate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    source = write_mp3(tmp_path / 'Artist feat. Guest - Song.mp3')
+    before = source.read_bytes()
+    repo = TagRepository()
+    write_tags = Mock()
+    monkeypatch.setattr(stages._file_executor, 'write_tags', write_tags)
+
+    for _ in range(2):
+        ctx, ui = SessionContext(dry_run, False, deep=True), Interactor()
+        admit(ctx, source)
+        assert stages.TagWritingStage().execute([source], ctx, repo, ui) == [source]
+        assert ctx.get_stat('tags_written') == 0
+        assert any('потеря окончания исполнителя' in msg for msg in ui.messages)
+
+    write_tags.assert_not_called()
+    assert tuple(tmp_path.iterdir()) == (source,)
+    assert source.read_bytes() == before
+    assert repo.read_tags_uncached(source).status is ReadStatus.EMPTY
+
+
 @pytest.mark.usefixtures('model_platform_guard')
 @pytest.mark.parametrize('dry_run', [True, pytest.param(False, marks=windows)])
 @pytest.mark.parametrize(
