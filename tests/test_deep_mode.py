@@ -14,6 +14,7 @@ import pytest
 import duplicate_removal
 import main as cli
 import pipeline_utils
+from cleanup_runner import get_audio_files
 from context import SessionContext
 from duplicate_analysis import CandidateGroup
 from file_state import FileRegistry, OperationStatus, inspect_file
@@ -165,7 +166,7 @@ def test_group_rechecks_before_any_deletion(
         TagRepository(),
         Interactor(),
     )
-    paths = cli.get_audio_files(a.parent, ctx, ui)
+    paths = get_audio_files(a.parent, ctx, ui)
     assert paths is not None
     real_remove = duplicate_removal.remove_exact_copies
     original = tmp_path / 'original'

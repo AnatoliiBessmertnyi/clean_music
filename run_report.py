@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from config import SUPPORTED_EXTENSIONS
 from file_state import FileIdentity, check_directory, regular_file_info
+from interactor import UserInteractor
 from report_events import Operation, log_operation
 from report_format import render_compact
 from tag_repository import AudioTags, TagRepository
@@ -148,11 +149,18 @@ def _snapshot_data(snapshot: FileSnapshot | None) -> dict[str, object] | None:
 class RunReport:
     """Журнал диалога и проверка диска; не изменяет музыкальные файлы."""
 
-    def __init__(self, directory: Path, dry_run: bool) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        dry_run: bool,
+        *,
+        interactor: UserInteractor | None = None,
+    ) -> None:
         directory.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%S.%fZ')
         self.path = directory / f'run-{stamp}-{uuid4().hex[:8]}.log'
         self.dry_run = dry_run
+        self._interactor = interactor
         self._handler = _ReportHandler(self.path, mode='x', encoding='utf-8')
         self._handler.structured_offsets = set()
         self._handler.setFormatter(
@@ -391,9 +399,7 @@ class RunReport:
         )
         summary = '; '.join(f'{status}: {count}' for status, count in counts.items())
         completeness = 'полная' if self.verification_complete else 'неполная'
-        sys.stdout.write(
-            f'Сверка файлов ({completeness}): {summary or "аудиофайлов нет"}\n'
-        )
+        self._display(f'Сверка файлов ({completeness}): {summary or "аудиофайлов нет"}')
 
     def __exit__(
         self,
@@ -418,7 +424,7 @@ class RunReport:
             except (Exception, KeyboardInterrupt) as final_error:
                 self.verification_complete = False
                 logger.exception('Итоговая сверка неполна: %s', final_error)
-                sys.stderr.write(f'Итоговая сверка неполна; см. {self.path}\n')
+                self._display_error(f'Итоговая сверка неполна; см. {self.path}')
             finally:
                 self.verification_seconds = time.perf_counter() - verification_started
             logger.info(
@@ -436,7 +442,7 @@ class RunReport:
                 logger.warning(
                     'СЫРОЙ ФОРМАТ: запуск прерван или сверка неполна; компактный отчёт не сформирован.'
                 )
-            sys.stdout.write(f'Полный отчёт: {self.path}\n')
+            self._display(f'Полный отчёт: {self.path}')
         finally:
             self._close()
         if compact:
@@ -516,7 +522,19 @@ class RunReport:
                 stream.write(f'{datetime.now().isoformat()} WARNING {message}\n')
         except OSError:
             pass
-        sys.stderr.write(message + '\n')
+        self._display_error(message)
+
+    def _display(self, message: str) -> None:
+        if self._interactor is None:
+            sys.stdout.write(message + '\n')
+        else:
+            self._interactor.display(message)
+
+    def _display_error(self, message: str) -> None:
+        if self._interactor is None:
+            sys.stderr.write(message + '\n')
+        else:
+            self._interactor.display_error(message)
 
     def _close(self) -> None:
         logger.removeHandler(self._handler)
