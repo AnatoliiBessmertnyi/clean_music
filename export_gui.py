@@ -259,12 +259,12 @@ class ExportPage(QWidget):
         details = f'<h2>{escape(path.as_posix())}</h2><p>{RESULT_LABELS[status]}</p>'
         if status in ('published', 'peak_limited'):
             details += (
-                f'<h1>{fields["source_lufs"]} → {fields["output_lufs"]} LUFS</h1>'
+                f'<h1>{fields["source_lufs"]:.2f} → {fields["output_lufs"]:.2f} LUFS</h1>'
                 '<p>Источник → копия</p>'
-                f'<p>Усиление: {fields["gain_db"]} dB · '
-                f'Отклонение от цели: {fields["deviation_lu"]} LU</p>'
-                f'<p>Пик источника: {fields["source_dbtp"]} dBTP · '
-                f'Пик копии: {fields["output_dbtp"]} dBTP</p>'
+                f'<p>Усиление: {fields["gain_db"]:+.2f} dB · '
+                f'Отклонение от цели: {fields["deviation_lu"]:+.2f} LU</p>'
+                f'<p>Пик источника: {fields["source_dbtp"]:.2f} dBTP · '
+                f'Пик копии: {fields["output_dbtp"]:.2f} dBTP</p>'
             )
         if status == 'peak_limited':
             details += (

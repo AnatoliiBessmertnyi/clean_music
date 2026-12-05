@@ -116,8 +116,11 @@ def test_export_window(
             details = page.details.toPlainText()
             if row['status'] in ('published', 'peak_limited'):
                 copies.add(row['path'])
-                assert f'{row["source_lufs"]} → {row["output_lufs"]} LUFS' in details
-                assert f'{row["output_dbtp"]} dBTP' in details
+                assert (
+                    f'{row["source_lufs"]:.2f} → {row["output_lufs"]:.2f} LUFS'
+                    in details
+                )
+                assert f'{row["output_dbtp"]:.2f} dBTP' in details
                 if row['status'] == 'peak_limited':
                     assert 'Усиление ограничено потолком' in details
             else:
