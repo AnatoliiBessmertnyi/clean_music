@@ -5,7 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -14,6 +14,7 @@ import pytest
 import duplicate_removal
 import main as cli
 import pipeline_utils
+from cleanup_runner import get_audio_files
 from context import SessionContext
 from duplicate_analysis import CandidateGroup
 from file_state import FileRegistry, OperationStatus, inspect_file
@@ -165,7 +166,7 @@ def test_group_rechecks_before_any_deletion(
         TagRepository(),
         Interactor(),
     )
-    paths = cli.get_audio_files(a.parent, ctx, ui)
+    paths = get_audio_files(a.parent, ctx, ui)
     assert paths is not None
     real_remove = duplicate_removal.remove_exact_copies
     original = tmp_path / 'original'
@@ -177,6 +178,8 @@ def test_group_rechecks_before_any_deletion(
         expected: dict[Path, duplicate_removal.Stamp],
         registry: FileRegistry,
         tags: TagRepository,
+        *,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> Generator[tuple[Path, OperationStatus, str]]:
         if failure == 'replace':
             c.rename(original)
@@ -189,9 +192,25 @@ def test_group_rechecks_before_any_deletion(
             Path(f'{c}:unique').write_bytes(b'unique')
         if failure == 'access':
             with duplicate_removal.guarded_file(c, exclusive=True):
-                yield from real_remove(group, winner, copies, expected, registry, tags)
+                yield from real_remove(
+                    group,
+                    winner,
+                    copies,
+                    expected,
+                    registry,
+                    tags,
+                    check_cancelled=check_cancelled,
+                )
         else:
-            yield from real_remove(group, winner, copies, expected, registry, tags)
+            yield from real_remove(
+                group,
+                winner,
+                copies,
+                expected,
+                registry,
+                tags,
+                check_cancelled=check_cancelled,
+            )
 
     monkeypatch.setattr(pipeline_utils, 'remove_exact_copies', intervene)
     pipeline_utils.process_duplicates(paths, ctx, repo, ui)

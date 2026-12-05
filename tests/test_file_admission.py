@@ -9,10 +9,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from cleanup_runner import get_audio_files
 from context import SessionContext
 from file_operations import FileExecutor
 from file_state import OperationStatus
-from main import get_audio_files
 from pipeline_utils import WSL_MODIFICATION_DISABLED
 from recovery_store import RecoveryStore
 from report_events import Operation

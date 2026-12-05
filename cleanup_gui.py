@@ -1,0 +1,716 @@
+"""Windows Widgets client for audio cleanup."""
+
+from __future__ import annotations
+
+import logging
+import sys
+from html import escape
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
+from typing import override
+
+from PySide6.QtCore import (  # type: ignore[import-not-found]
+    QAbstractTableModel,
+    QFile,
+    QModelIndex,
+    QPersistentModelIndex,
+    Qt,
+    QUrl,
+    Signal,
+    Slot,
+)
+from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QFont  # type: ignore[import-not-found]
+from PySide6.QtWidgets import (  # type: ignore[import-not-found]
+    QAbstractItemView,
+    QApplication,
+    QButtonGroup,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QTableView,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cleanup_interaction import Answer, Question, StageEvent
+from cleanup_runner import CleanupResult, run_cleanup
+from export_gui import ExportPage
+from preview_results import PreviewRow, preview_rows
+from report_events import Operation
+from run_report import FileChange
+from user_settings import Mode, settings_path
+
+PHASES = {
+    'directory_check': 'Проверка папки',
+    'scan': 'Сканирование',
+    'processing': 'Обработка',
+    'verification': 'Сверка',
+}
+OPERATION_NAMES = {
+    'rename': 'Переименование',
+    'tags': 'Запись тегов',
+    'duplicate_delete': 'Удаление точной копии',
+    'recovery': 'Восстановление',
+    'scan': 'Сканирование',
+    'selection': 'Выбор файлов',
+}
+type ResultRow = PreviewRow | FileChange | Operation
+STYLESHEET = """
+QWidget { background: #1c1e21; color: #f0f0f1; font-size: 15px; }
+QPushButton, QLineEdit { padding: 8px 12px; border: 1px solid #67696d;
+    border-radius: 6px; background: #282a2d; }
+QPushButton:hover { border-color: #ffc455; }
+QPushButton:checked, QPushButton#preview:enabled { background: #ffc455; color: #171717;
+    font-weight: bold; border-color: #ffc455; }
+QPushButton:disabled { background: #282a2d; color: #a4a4a8; border-color: #44464a; }
+QPushButton:focus, QLineEdit:focus { border-color: #ffc455; }
+QLabel#section { color: #ffc455; font-weight: bold; padding: 5px 0; }
+QLabel#heading { font-size: 29px; font-weight: bold; }
+QLabel#phases { padding: 6px 0; }
+QFrame[frameShape="4"], QSplitter::handle { color: #56585d; background: #56585d; }
+QTableView, QTreeWidget, QPlainTextEdit, QListWidget, QTextBrowser { border: 1px solid #424448; }
+QTabBar::tab { background: #282a2d; padding: 9px 22px; border-bottom: 3px solid #424448; }
+QTabBar::tab:selected { border-bottom-color: #ffc455; }
+QTabBar::tab:disabled { color: #a4a4a8; }
+QProgressBar { border: 0; background: #424448; }
+QProgressBar::chunk { background: #ffc455; }
+QHeaderView::section { background: #2b2d30; color: #f0f0f1; padding: 9px;
+    border: 0; text-align: left; }
+QTableView::item:selected, QTreeWidget::item:selected, QListWidget::item:selected {
+    background: #594322; color: #fff3da; }
+"""
+
+
+class PreviewTable(QAbstractTableModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[ResultRow] = []
+
+    def replace_rows(self, rows: list[ResultRow]) -> None:
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+    @override
+    def rowCount(
+        self, parent: QModelIndex | QPersistentModelIndex | None = None
+    ) -> int:
+        return 0 if parent is not None and parent.isValid() else len(self.rows)
+
+    @override
+    def columnCount(
+        self, parent: QModelIndex | QPersistentModelIndex | None = None
+    ) -> int:
+        return 0 if parent is not None and parent.isValid() else 2
+
+    @override
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> str | None:
+        if (
+            orientation == Qt.Orientation.Horizontal
+            and role == Qt.ItemDataRole.DisplayRole
+        ):
+            return ('Файл', 'Результат')[section]
+        return None
+
+    def data(
+        self,
+        index: QModelIndex | QPersistentModelIndex,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> str | QColor | None:
+        if not index.isValid():
+            return None
+        row = self.rows[index.row()]
+        path = Path(row.path)
+        status = row.result if isinstance(row, Operation) else row.status
+        if role == Qt.ItemDataRole.DisplayRole:
+            return path.name if index.column() == 0 else status
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if index.column() == 0:
+                return str(path)
+            if isinstance(row, Operation):
+                return row.reason
+            return (
+                '\n'.join((status, *row.notes))
+                if isinstance(row, PreviewRow)
+                else status
+            )
+        if (
+            role == Qt.ItemDataRole.ForegroundRole
+            and index.column() == 1
+            and isinstance(row, PreviewRow)
+            and row.proposed
+        ):
+            return QColor('#ffc455')
+        return None
+
+
+class PreviewDialog(QDialog):
+    def __init__(self, question: Question, parent: QWidget, *, dry_run: bool) -> None:
+        super().__init__(parent)
+        self.question = question
+        self.setWindowTitle(
+            'Решение для предпросмотра' if dry_run else 'Решение для очистки'
+        )
+        self.resize(640, 380)
+        layout = QVBoxLayout(self)
+        message = QLabel(question.message.strip())
+        message.setTextFormat(Qt.TextFormat.PlainText)
+        message.setWordWrap(True)
+        layout.addWidget(message)
+        if question.paths:
+            paths = QPlainTextEdit('\n'.join(path.name for path in question.paths))
+            paths.setReadOnly(True)
+            paths.setMaximumHeight(120)
+            layout.addWidget(paths)
+        self.options = QListWidget()
+        self.entry = QLineEdit(question.default)
+        if question.input_kind == 'text':
+            layout.addWidget(self.entry)
+            self.entry.setFocus()
+        else:
+            if question.input_kind == 'exclude':
+                layout.addWidget(QLabel('Отметьте варианты, которые нужно исключить'))
+            for identifier, label in question.options:
+                item = QListWidgetItem(label, self.options)
+                item.setToolTip(label)
+                if question.input_kind == 'exclude':
+                    item.setCheckState(Qt.CheckState.Unchecked)
+                elif identifier == question.default:
+                    self.options.setCurrentItem(item)
+            if question.input_kind == 'choice' and self.options.currentRow() < 0:
+                self.options.setCurrentRow(0)
+            layout.addWidget(self.options)
+            self.options.setFocus()
+        buttons = QDialogButtonBox()
+        buttons.addButton('Продолжить', QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton('Остановить', QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def answer(self) -> Answer:
+        if self.question.input_kind == 'text':
+            return Answer(self.entry.text())
+        if self.question.input_kind == 'exclude':
+            return Answer(
+                tuple(
+                    identifier
+                    for index, (identifier, _) in enumerate(self.question.options)
+                    if self.options.item(index).checkState() == Qt.CheckState.Checked
+                )
+            )
+        index = self.options.currentRow()
+        return Answer(
+            self.question.options[index][0] if index >= 0 else self.question.default
+        )
+
+
+class PreviewWorker:
+    def __init__(self, window: PreviewWindow) -> None:
+        self.window = window
+        self.errors: list[str] = []
+        self.operations: list[Operation] = []
+
+    def prompt(self, message: str, default: str = '') -> str:
+        raise RuntimeError(f'Вопрос без структурированных вариантов: {message}')
+
+    def display(self, message: str) -> None:
+        logging.getLogger('clean_music').info(message)
+
+    def display_error(self, message: str) -> None:
+        self.errors.append(message)
+        logging.getLogger('clean_music').error(message)
+
+    def observe(self, event: StageEvent | Operation) -> None:
+        if isinstance(event, Operation):
+            self.operations.append(event)
+        else:
+            self.window.progress_received.emit(event)
+
+    def ask(self, question: Question, cancellation: Event) -> Answer | None:
+        replies: Queue[Answer | None] = Queue(maxsize=1)
+        self.window.question_received.emit(question, replies)
+        while not cancellation.is_set():
+            try:
+                return replies.get(timeout=0.1)
+            except Empty:
+                continue
+        return None
+
+    def run(self, directory: Path, mode: Mode, dry_run: bool) -> None:
+        result = None
+        rows: list[ResultRow] = []
+        try:
+            result = run_cleanup(
+                directory,
+                mode=mode,
+                dry_run=dry_run,
+                interactor=self,
+                report_directory=settings_path().parent / 'logs',
+                cancellation=self.window.cancellation,
+                ask=self.ask,
+                on_event=self.observe,
+            )
+            if dry_run:
+                rows.extend(preview_rows(result.changes, self.operations))
+        except Exception as exc:
+            self.display_error(str(exc) or type(exc).__name__)
+        if not dry_run:
+            rows.extend(
+                operation for operation in self.operations if not operation.proposed
+            )
+            if result:
+                rows.extend(
+                    change for change in result.changes if change.status != 'не изменён'
+                )
+        self.window.run_finished.emit(
+            result, rows, '\n'.join(dict.fromkeys(self.errors))
+        )
+
+
+class PreviewWindow(QMainWindow):
+    progress_received = Signal(object)
+    question_received = Signal(object, object)
+    run_finished = Signal(object, object, str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle('clean_music')
+        self.resize(1190, 690)
+        self.setMinimumSize(820, 560)
+        self.cancellation = Event()
+        self.running = False
+        self.dry_run = True
+        self.preview_selection: tuple[str, Mode] | None = None
+        self.completed_stages = 0
+        self.total_stages = 0
+        self.report_path: Path | None = None
+
+        page = QWidget()
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+        self.tabs.addTab(page, 'Очистка')
+        self.export_page = ExportPage()
+        self.tabs.addTab(self.export_page, 'Экспорт MP3')
+        self.export_page.busy_changed.connect(self.set_cleanup_available)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 12, 22, 18)
+        layout.setSpacing(11)
+        self.controls = QWidget()
+        controls = QHBoxLayout(self.controls)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.addWidget(QLabel('Папка'))
+        self.directory = QLineEdit()
+        self.directory.setReadOnly(True)
+        self.directory.setPlaceholderText('Выберите локальную папку NTFS')
+        controls.addWidget(self.directory, 1)
+        choose = QPushButton('Выбрать…')
+        choose.clicked.connect(self.choose_directory)
+        controls.addWidget(choose)
+        controls.addWidget(QLabel('Режим'))
+        self.modes = QButtonGroup(self)
+        self.safe = QPushButton('Safe')
+        for button in (self.safe, QPushButton('Deep')):
+            button.setCheckable(True)
+            self.modes.addButton(button)
+            controls.addWidget(button)
+        self.safe.setChecked(True)
+        self.preview = QPushButton('Предпросмотр (dry-run)')
+        self.preview.setObjectName('preview')
+        self.preview.setEnabled(False)
+        self.preview.clicked.connect(self.start_preview)
+        controls.addWidget(self.preview)
+        self.directory.textChanged.connect(self.update_apply)
+        self.modes.buttonToggled.connect(self.update_apply)
+        layout.addWidget(self.controls)
+
+        self.heading = QLabel('Предпросмотр очистки')
+        self.heading.setObjectName('heading')
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.phases = QLabel()
+        self.phases.setObjectName('phases')
+        self.stage = QLabel()
+        self.stage.setWordWrap(True)
+        for section_widgets in (
+            (self.heading, self.summary),
+            (self.phases, self.stage),
+        ):
+            line = QFrame()
+            line.setFrameShape(QFrame.Shape.HLine)
+            layout.addWidget(line)
+            for widget in section_widgets:
+                layout.addWidget(widget)
+        self.show_phase('')
+
+        splitter = QSplitter()
+        self.table = QTableView()
+        self.model = PreviewTable()
+        self.table.setModel(self.model)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(35)
+        self.table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.table.selectionModel().currentRowChanged.connect(self.show_details)
+        splitter.addWidget(self.table)
+        self.details = QTextBrowser()
+        self.details.setPlaceholderText('Выберите файл, чтобы увидеть подробности')
+        splitter.addWidget(self.details)
+        splitter.setSizes([540, 610])
+        layout.addWidget(splitter, 1)
+
+        footer = QHBoxLayout()
+        self.message = QLabel()
+        self.message.setWordWrap(True)
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
+        self.message.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        footer.addWidget(self.message, 1)
+        self.open_report = QPushButton('Открыть отчёт')
+        self.open_report.setEnabled(False)
+        self.open_report.clicked.connect(self.show_report)
+        footer.addWidget(self.open_report)
+        self.save_report = QPushButton('Сохранить копию…')
+        self.save_report.setEnabled(False)
+        self.save_report.clicked.connect(self.copy_report)
+        footer.addWidget(self.save_report)
+        self.apply = QPushButton('Применить…')
+        self.apply.setEnabled(False)
+        self.apply.clicked.connect(self.start_apply)
+        footer.addWidget(self.apply)
+        self.stop = QPushButton('Остановить')
+        self.stop.setEnabled(False)
+        self.stop.clicked.connect(self.cancel_run)
+        footer.addWidget(self.stop)
+        layout.addLayout(footer)
+
+        self.progress_received.connect(self.show_progress)
+        self.question_received.connect(self.show_question)
+        self.run_finished.connect(self.finish_run)
+        self.setStyleSheet(STYLESHEET)
+
+    @Slot(bool)
+    def set_cleanup_available(self, export_running: bool) -> None:
+        self.tabs.setTabEnabled(0, not export_running)
+
+    @Slot()
+    def choose_directory(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, 'Папка коллекции', self.directory.text()
+        )
+        if path:
+            self.directory.setText(path)
+            self.directory.setToolTip(path)
+            self.preview.setEnabled(True)
+
+    @Slot()
+    def start_preview(self) -> None:
+        self.start_run(dry_run=True)
+
+    def selection(self) -> tuple[str, Mode]:
+        mode: Mode = 'safe' if self.safe.isChecked() else 'deep'
+        return self.directory.text(), mode
+
+    @Slot()
+    def update_apply(self) -> None:
+        self.apply.setEnabled(
+            not self.running and self.preview_selection == self.selection()
+        )
+
+    @Slot()
+    def start_apply(self) -> None:
+        if not self.apply.isEnabled():
+            return
+        directory, mode = self.selection()
+        if (
+            mode == 'deep'
+            and QMessageBox.warning(
+                self,
+                'Подтверждение Deep',
+                f'Запустить Deep в папке «{directory}»? Этот запуск может изменить файлы '
+                'и удалить точные копии.',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self.start_run(dry_run=False)
+
+    def start_run(self, *, dry_run: bool) -> None:
+        directory, mode = self.selection()
+        if self.running or self.export_page.running or not directory:
+            return
+        self.dry_run = dry_run
+        self.preview_selection = None
+        self.running = True
+        self.tabs.setTabEnabled(1, False)
+        self.update_apply()
+        self.cancellation.clear()
+        self.completed_stages = 0
+        self.total_stages = 0
+        self.controls.setEnabled(False)
+        self.stop.setEnabled(True)
+        self.open_report.setEnabled(False)
+        self.save_report.setEnabled(False)
+        self.report_path = None
+        self.model.replace_rows([])
+        self.details.clear()
+        self.heading.setText(
+            'Предпросмотр выполняется' if dry_run else 'Очистка выполняется'
+        )
+        self.summary.clear()
+        self.message.clear()
+        self.message.setToolTip('')
+        self.show_phase('Проверка папки')
+        self.stage.clear()
+        worker = PreviewWorker(self)
+        Thread(target=worker.run, args=(Path(directory), mode, dry_run)).start()
+
+    def show_phase(self, active: str) -> None:
+        phases = (*PHASES.values(), 'Предпросмотр' if self.dry_run else 'Итог')
+        self.phases.setText(
+            ' &nbsp; → &nbsp; '.join(
+                f'<span style="color: #ffc455">● {phase}</span>'
+                if phase == active
+                else phase
+                for phase in phases
+            )
+        )
+
+    @Slot(object)
+    def show_progress(self, event: StageEvent) -> None:
+        if event.state == 'completed' and event.index and event.total:
+            self.completed_stages = event.index
+            self.total_stages = event.total
+        if event.state != 'started':
+            return
+        self.show_phase(PHASES.get(event.phase, event.phase))
+        self.stage.setText(
+            f'Этап {event.index} из {event.total} · {event.name}' if event.index else ''
+        )
+
+    @Slot(object, object)
+    def show_question(self, question: Question, replies: Queue[Answer | None]) -> None:
+        if self.cancellation.is_set():
+            replies.put_nowait(None)
+            return
+        dialog = PreviewDialog(question, self, dry_run=self.dry_run)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if not accepted:
+            self.cancel_run()
+        replies.put_nowait(dialog.answer() if accepted else None)
+        dialog.deleteLater()
+
+    @Slot()
+    def cancel_run(self) -> None:
+        if not self.running:
+            return
+        self.cancellation.set()
+        self.stop.setEnabled(False)
+        self.heading.setText('Останавливается')
+        self.message.setText('Ожидание безопасной остановки и итоговой сверки…')
+
+    @Slot(object, object, str)
+    def finish_run(
+        self, result: CleanupResult | None, rows: list[ResultRow], errors: str
+    ) -> None:
+        self.running = False
+        self.tabs.setTabEnabled(1, True)
+        self.controls.setEnabled(True)
+        self.stop.setEnabled(False)
+        self.report_path = result.report_path if result else None
+        self.open_report.setEnabled(self.report_path is not None)
+        self.save_report.setEnabled(self.report_path is not None)
+        status = result.status if result else 'failed'
+        if self.dry_run and status == 'completed':
+            self.preview_selection = self.selection()
+        self.update_apply()
+        self.heading.setText(
+            {
+                'completed': 'Предпросмотр завершён'
+                if self.dry_run
+                else 'Очистка завершена',
+                'cancelled': 'Предпросмотр отменён'
+                if self.dry_run
+                else 'Очистка отменена',
+                'failed': 'Сбой предпросмотра' if self.dry_run else 'Сбой очистки',
+                'report_unavailable': 'Отчёт недоступен',
+            }[status]
+        )
+        if not self.dry_run:
+            self.show_phase('Итог')
+        elif status == 'completed':
+            self.show_phase('Предпросмотр')
+        if self.total_stages:
+            self.stage.setText(
+                f'Завершено этапов: {self.completed_stages} из {self.total_stages}'
+            )
+        else:
+            self.stage.clear()
+        if self.dry_run and (rows or status == 'completed'):
+            previews = [row for row in rows if isinstance(row, PreviewRow)]
+            self.summary.setText(
+                f'Проверено: {len(previews)}   ·   С предложениями: {sum(row.proposed for row in previews)}'
+                f'   ·   Без изменений: {sum(not (row.proposed or row.conflict or row.skipped) for row in previews)}'
+                f'   ·   Конфликты: {sum(row.conflict for row in previews)}'
+                f'   ·   Пропуски: {sum(row.skipped for row in previews)}'
+            )
+        report_message = ''
+        if self.dry_run:
+            report_message = 'Прогноз не записывает изменения в коллекцию.'
+            if result and result.report_path and not result.verification_complete:
+                report_message += ' Сверка неполна.'
+        else:
+            operations = [row for row in rows if isinstance(row, Operation)]
+            self.summary.setText(
+                f'Подтверждённые операции: {sum(row.result == "успех" for row in operations)}'
+                f'   ·   Пропуски: {sum(row.result == "пропуск" for row in operations)}'
+                f'   ·   Конфликты и отказы: {sum(row.result in ("конфликт", "отказ", "блокировка", "неопределённость") for row in operations)}'
+                f'   ·   Сверка: {"полная" if result and result.verification_complete else "неполная"}'
+            )
+        if errors:
+            self.message.setToolTip(errors)
+            report_message += '\n' + errors.splitlines()[0]
+        else:
+            self.message.setToolTip('')
+        self.message.setText(report_message)
+        self.model.replace_rows(rows)
+        if rows:
+            self.table.selectRow(0)
+
+    @Slot(QModelIndex)
+    def show_details(self, index: QModelIndex) -> None:
+        if not index.isValid():
+            self.details.clear()
+            return
+        row = self.model.rows[index.row()]
+        if isinstance(row, Operation):
+            operation_details = (
+                OPERATION_NAMES.get(row.kind, row.kind),
+                row.result,
+                row.path,
+                row.target,
+                row.stage,
+                row.reason,
+                f'Исполнитель: {row.artist}' if row.artist is not None else '',
+                f'Название: {row.title}' if row.title is not None else '',
+            )
+            self.details.setHtml(
+                ''.join(
+                    f'<p>{escape(value)}</p>' for value in operation_details if value
+                )
+            )
+            return
+        if isinstance(row, FileChange):
+            before, after = row.before, row.after
+            verification_details = (
+                row.status,
+                f'До: {before.path}' if before else '',
+                f'После: {after.path}' if after else '',
+                *(before.errors if before else ()),
+                *(after.errors if after else ()),
+            )
+            self.details.setHtml(
+                ''.join(
+                    f'<p>{escape(value)}</p>' for value in verification_details if value
+                )
+            )
+            return
+        fields = (
+            ('Имя файла', row.path.name, row.name),
+            ('Исполнитель', row.artist_before, row.artist),
+            ('Название', row.title_before, row.title),
+        )
+        comparison = ''.join(
+            f'<tr><td>{label}</td><td>{escape(before or "—")}</td>'
+            f'<td>{escape(after or "—")}</td></tr>'
+            for label, before, after in fields
+        )
+        notes = ''.join(f'<p>{escape(note)}</p>' for note in row.notes)
+        self.details.setHtml(
+            f'<h2>{escape(row.path.name)}</h2><table width="100%" cellspacing="8">'
+            '<tr><td></td><td>Сейчас</td><td style="color: #ffc455">Предлагается</td></tr>'
+            f'{comparison}</table>{notes}'
+        )
+
+    @Slot()
+    def show_report(self) -> None:
+        if self.report_path and not QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(self.report_path))
+        ):
+            self.message.setText(f'Не удалось открыть отчёт: {self.report_path}')
+
+    @Slot()
+    def copy_report(self) -> None:
+        if self.report_path is None:
+            return
+        destination, _ = QFileDialog.getSaveFileName(
+            self,
+            'Сохранить копию отчёта',
+            self.report_path.name,
+            'Журналы (*.log);;Все файлы (*)',
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if destination:
+            report = QFile(str(self.report_path))
+            self.message.setText(
+                f'Копия сохранена: {destination}'
+                if report.copy(destination)
+                else f'Не удалось сохранить копию: {report.errorString()}'
+            )
+
+    @override
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.export_page.running:
+            self.export_page.cancel_run()
+            event.ignore()
+        elif self.running:
+            self.cancel_run()
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+
+def main() -> int:
+    if sys.platform != 'win32':
+        sys.stderr.write('Графический клиент доступен в Windows.\n')
+        return 1
+    app = QApplication(sys.argv)
+    app.setStyle('Fusion')
+    app.setFont(QFont('Segoe UI', 10))
+    window = PreviewWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

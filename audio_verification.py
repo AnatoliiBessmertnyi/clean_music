@@ -6,11 +6,17 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID
+
+# В портативном GUI дочерние консольные процессы работают без отдельных окон.
+FFMPEG_CREATION_FLAGS = (
+    getattr(subprocess, 'CREATE_NO_WINDOW', 0) if getattr(sys, 'frozen', False) else 0
+)
 
 _FORMATS = {
     '.mp3': 'mp3',
@@ -109,6 +115,7 @@ def audio_signature(
             stdout=output,
             stderr=subprocess.PIPE,
             check=False,
+            creationflags=FFMPEG_CREATION_FLAGS,
         )
         if result.returncode or result.stderr:
             raise OSError('ffprobe не смог полностью прочитать аудиопоток')

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Protocol
 
@@ -67,8 +68,7 @@ class AudioProcessingPipeline:
         total_stages = len(self._stages)
 
         for index, stage in enumerate(self._stages, start=1):
-            if ctx.report is not None:
-                ctx.report.stage = stage.name
+            ctx.check_cancelled()
             # Красивый вывод, идентичный старой функции stage()
             interactor.display(f'\n{"=" * 60}')
             interactor.display(f'[Этап {index}/{total_stages}] {stage.name}')
@@ -76,9 +76,20 @@ class AudioProcessingPipeline:
             ctx.log_debug(f'Начинаю этап {index}/{total_stages}: {stage.name}')
 
             # Выполняем этап
-            stage.execute(current_files, ctx, repo, interactor)
+            progress = (
+                ctx.report.progress(
+                    'processing', stage.name, index=index, total=total_stages
+                )
+                if ctx.report is not None
+                else nullcontext()
+            )
+            with progress:
+                ctx.check_cancelled()
+                stage.execute(current_files, ctx, repo, interactor)
+                ctx.check_cancelled()
             current_files = ctx.present_paths(file_ids)
 
             interactor.display(f'\n✅ Этап "{stage.name}" успешно завершен.')
 
+        ctx.check_cancelled()
         return current_files

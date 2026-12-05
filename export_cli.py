@@ -7,10 +7,12 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 from typing import IO
 
-from audio_verification import find_ffmpeg_tool, find_ffprobe
+from audio_verification import FFMPEG_CREATION_FLAGS, find_ffmpeg_tool, find_ffprobe
 from export_publication import (
     ExportConflictError,
     ExportDestinationError,
@@ -22,6 +24,10 @@ from export_publication import (
 from mp3_loudness import LoudnessError, LoudnessFailure
 
 
+class ExportCancelledError(Exception):
+    """Запрошена остановка между треками."""
+
+
 def _tool_output(command: str, option: str) -> str:
     result = subprocess.run(
         [command, '-hide_banner', option],
@@ -29,6 +35,7 @@ def _tool_output(command: str, option: str) -> str:
         capture_output=True,
         encoding='utf-8',
         errors='replace',
+        creationflags=FFMPEG_CREATION_FLAGS,
         check=False,
     )
     if result.returncode:
@@ -75,9 +82,26 @@ def _write_entry(
     os.fsync(report.fileno())
 
 
-def _export_tracks(source: Path, destination: Path, report: IO[str]) -> int:
+def _export_tracks(
+    source: Path,
+    destination: Path,
+    report: IO[str],
+    *,
+    cancellation: Event | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    on_entry: Callable[[Path, str, dict[str, object]], None] | None = None,
+) -> int:
+    def checkpoint() -> None:
+        if cancellation is not None and cancellation.is_set():
+            raise ExportCancelledError
+
+    def record(relative: Path, status: str, **fields: object) -> None:
+        _write_entry(report, relative, status, **fields)
+        if on_entry is not None:
+            on_entry(relative, status, fields)
+
     def skip(relative: Path, reason: str) -> None:
-        _write_entry(report, relative, 'skipped', reason=reason)
+        record(relative, 'skipped', reason=reason)
 
     failed = False
 
@@ -85,7 +109,7 @@ def _export_tracks(source: Path, destination: Path, report: IO[str]) -> int:
         nonlocal failed
         notes = getattr(exc, '__notes__', ())
         reason = '\n'.join((str(exc), *notes))
-        _write_entry(report, relative, 'error', reason=reason)
+        record(relative, 'error', reason=reason)
         if (
             isinstance(exc, ExportDestinationError)
             or exc.errno in (errno.ENOSPC, errno.EDQUOT)
@@ -95,13 +119,20 @@ def _export_tracks(source: Path, destination: Path, report: IO[str]) -> int:
             raise exc
         failed = True
 
-    for relative in iter_export_mp3s(source, on_skip=skip, on_error=record_failure):
+    if on_progress is not None:
+        on_progress('Поиск MP3')
+    for relative in iter_export_mp3s(
+        source, on_skip=skip, on_error=record_failure, checkpoint=checkpoint
+    ):
+        checkpoint()
+        if on_progress is not None:
+            on_progress(f'Обработка трека · {relative.as_posix()}')
         try:
             result = publish_export_mp3(source, destination, relative)
         except ExportConflictError as exc:
             skip(relative, str(exc))
         except KeyboardInterrupt:
-            _write_entry(report, relative, 'error', reason='прервано пользователем')
+            record(relative, 'error', reason='прервано пользователем')
             raise
         except OSError as exc:
             if (
@@ -117,8 +148,7 @@ def _export_tracks(source: Path, destination: Path, report: IO[str]) -> int:
             else:
                 record_failure(relative, exc)
         else:
-            _write_entry(
-                report,
+            record(
                 relative,
                 'peak_limited' if result.peak_limited else 'published',
                 source_lufs=result.source.integrated_lufs,
@@ -128,7 +158,49 @@ def _export_tracks(source: Path, destination: Path, report: IO[str]) -> int:
                 gain_db=result.gain_db,
                 deviation_lu=result.deviation_lu,
             )
+        checkpoint()
+        if on_progress is not None:
+            on_progress('Поиск MP3')
     return int(failed)
+
+
+def export_mp3(
+    source: Path,
+    destination: Path,
+    *,
+    on_report: Callable[[Path], None],
+    cancellation: Event | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    on_entry: Callable[[Path, str, dict[str, object]], None] | None = None,
+) -> int:
+    """Выполняет общий запуск CLI и GUI с отчётом и публикацией без замены."""
+    if on_progress is not None:
+        on_progress('Проверка папок и FFmpeg/ffprobe')
+    source, destination = validate_export_roots(source, destination)
+    _check_tools()
+    if cancellation is not None and cancellation.is_set():
+        raise ExportCancelledError
+    with (
+        guarded_export_destination(source, destination),
+        tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            errors='backslashreplace',
+            prefix='export-mp3-',
+            suffix='.jsonl',
+            dir=destination,
+            delete=False,
+        ) as report,
+    ):
+        on_report(Path(report.name))
+        return _export_tracks(
+            source,
+            destination,
+            report.file,
+            cancellation=cancellation,
+            on_progress=on_progress,
+            on_entry=on_entry,
+        )
 
 
 def run_export(args: list[str]) -> int:
@@ -139,23 +211,16 @@ def run_export(args: list[str]) -> int:
     if len(args) != 2 or not all(arg.strip() for arg in args):
         sys.stderr.write(usage)
         return 1
+
+    def announce_report(path: Path) -> None:
+        sys.stdout.write(f'Отчёт экспорта: {path}\n')
+
     try:
-        source, destination = validate_export_roots(Path(args[0]), Path(args[1]))
-        _check_tools()
-        with (
-            guarded_export_destination(source, destination),
-            tempfile.NamedTemporaryFile(
-                mode='w',
-                encoding='utf-8',
-                errors='backslashreplace',
-                prefix='export-mp3-',
-                suffix='.jsonl',
-                dir=destination,
-                delete=False,
-            ) as report,
-        ):
-            sys.stdout.write(f'Отчёт экспорта: {report.name}\n')
-            return _export_tracks(source, destination, report.file)
+        return export_mp3(
+            Path(args[0]),
+            Path(args[1]),
+            on_report=announce_report,
+        )
     except KeyboardInterrupt:
         sys.stderr.write('Экспорт прерван пользователем.\n')
     except OSError as exc:
