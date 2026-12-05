@@ -9,6 +9,7 @@ from pathlib import Path
 from audio_verification import find_ffmpeg_tool
 from config import SUPPORTED_EXTENSIONS
 from context import SessionContext
+from export_cli import run_export
 from file_state import check_directory, inspect_file
 from interactor import ConsoleInteractor, UserInteractor, choose_mode, logged_input
 from pipeline import AudioProcessingPipeline
@@ -84,6 +85,8 @@ def format_stats_message(stats: dict[str, int]) -> str:
 
 def main() -> None:
     """Создаёт один журнал до любых вопросов и файловых изменений."""
+    if sys.argv[1:2] == ['export-mp3']:
+        raise SystemExit(run_export(sys.argv[2:]))
     try:
         report = RunReport(Path(__file__).parent / 'logs', '--dry-run' in sys.argv)
     except OSError as exc:

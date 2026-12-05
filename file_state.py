@@ -11,19 +11,41 @@ from pathlib import Path
 type FileIdentity = tuple[int, int]
 
 
+class ReparsePointError(OSError):
+    """Запись является ссылкой или reparse point."""
+
+
+def _windows_entry_attributes(path: Path) -> int:
+    if sys.platform != 'win32':
+        raise OSError('атрибуты записи доступны только в Windows')
+    attributes = int(ctypes.windll.kernel32.GetFileAttributesW(str(path)))
+    if attributes == -1:
+        raise ctypes.WinError()
+    return attributes
+
+
+def entry_exists(path: Path) -> bool:
+    """Проверяет занятость имени без раскрытия ссылки и reparse point."""
+    try:
+        if sys.platform == 'win32':
+            _windows_entry_attributes(path)
+        else:
+            path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def entry_info(path: Path) -> os.stat_result:
     """Проверяет запись каталога перед lstat, который может раскрыть reparse point."""
     if sys.platform == 'win32':
-        attributes = ctypes.windll.kernel32.GetFileAttributesW(str(path))
-        if attributes == -1:
-            raise ctypes.WinError()
-        if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise OSError(f'ссылка или reparse point: {path}')
+        if _windows_entry_attributes(path) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ReparsePointError(f'ссылка или reparse point: {path}')
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or (
         getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     ):
-        raise OSError(f'ссылка или reparse point: {path}')
+        raise ReparsePointError(f'ссылка или reparse point: {path}')
     return info
 
 
