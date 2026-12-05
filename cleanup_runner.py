@@ -6,9 +6,16 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Literal
 
 from audio_verification import find_ffmpeg_tool
+from cleanup_interaction import (
+    CleanupCancelledError,
+    CleanupInteractor,
+    EventHandler,
+    QuestionHandler,
+)
 from config import SUPPORTED_EXTENSIONS
 from context import SessionContext
 from file_state import check_directory, inspect_file
@@ -33,7 +40,7 @@ from user_settings import Mode
 
 REPORT_START_ERROR = 'Не удалось создать журнал; обработка не начата'
 
-CleanupStatus = Literal['completed', 'failed', 'report_unavailable']
+CleanupStatus = Literal['completed', 'failed', 'cancelled', 'report_unavailable']
 
 
 @dataclass(frozen=True)
@@ -49,12 +56,16 @@ class CleanupReportUnavailableError(OSError):
 
 @contextmanager
 def cleanup_report(
-    directory: Path, dry_run: bool, *, interactor: UserInteractor | None = None
+    directory: Path,
+    dry_run: bool,
+    *,
+    interactor: UserInteractor | None = None,
+    on_event: EventHandler | None = None,
 ) -> Iterator[RunReport]:
     with ExitStack() as stack:
         try:
             report = stack.enter_context(
-                RunReport(directory, dry_run, interactor=interactor)
+                RunReport(directory, dry_run, interactor=interactor, on_event=on_event)
             )
         except OSError as exc:
             raise CleanupReportUnavailableError(str(exc)) from exc
@@ -69,18 +80,32 @@ def run_cleanup(
     interactor: UserInteractor,
     report_directory: Path,
     debug: bool = False,
+    cancellation: Event | None = None,
+    ask: QuestionHandler | None = None,
+    on_event: EventHandler | None = None,
 ) -> CleanupResult:
-    """Run cleanup in the selected mode and return the finalized report status."""
+    """Run cleanup synchronously and return after journal verification.
+
+    Callbacks run on the processing thread. An interactive handler must stop
+    waiting when cancellation is set, or return None to cancel the run itself.
+    The legacy prompt fallback checks cancellation before and after input.
+    """
     if mode not in ('safe', 'deep'):
         raise ValueError(f'Unsupported cleanup mode: {mode!r}')
+    ui = CleanupInteractor(
+        interactor, cancellation if cancellation is not None else Event(), ask
+    )
+    status: CleanupStatus
     with ExitStack() as recovery_session:
         try:
             with cleanup_report(
-                report_directory, dry_run, interactor=interactor
+                report_directory, dry_run, interactor=interactor, on_event=on_event
             ) as report:
                 status = execute_cleanup(
-                    directory, mode, interactor, report, recovery_session, debug=debug
+                    directory, mode, ui, report, recovery_session, debug=debug
                 )
+        except CleanupCancelledError:
+            status = 'cancelled'
         except CleanupReportUnavailableError as exc:
             interactor.display_error(f'{REPORT_START_ERROR}: {exc}')
             return CleanupResult('report_unavailable', None, False)
@@ -101,6 +126,8 @@ def execute_cleanup(
     ctx = SessionContext(
         dry_run=report.dry_run, debug=debug, report=report, deep=mode == 'deep'
     )
+    if isinstance(interactor, CleanupInteractor):
+        ctx.cancellation_checkpoint = interactor.check_cancelled
     repo = TagRepository()
     execution = 'прогноз' if ctx.dry_run else 'обычный запуск'
     interactor.display(f'2/5 Выбрано: {target_dir} | {mode} | {execution}')
@@ -121,18 +148,22 @@ def execute_cleanup(
         interactor.display(' '.join(notices))
     diagnostic = ctx.dry_run or os.name != 'nt'
     try:
-        interactor.display('4/5 Проверка папки и восстановление...')
-        if not target_dir.is_dir():
-            raise OSError('путь не является доступной папкой')
-        if os.name == 'nt' and not windows_local_ntfs(target_dir.absolute()):
-            raise OSError('требуется локальный NTFS в Windows')
-        if on_valid_directory is not None:
-            on_valid_directory()
-        recovery = RecoveryStore(target_dir, diagnostic=diagnostic)
-        if recovery_session.enter_context(recovery.session()):
-            recover_renames(recovery, ctx, interactor, diagnostic=diagnostic)
-        if not diagnostic:
-            ctx.recovery = recovery
+        with report.progress('directory_check'):
+            ctx.check_cancelled()
+            interactor.display('4/5 Проверка папки и восстановление...')
+            if not target_dir.is_dir():
+                raise OSError('путь не является доступной папкой')
+            if os.name == 'nt' and not windows_local_ntfs(target_dir.absolute()):
+                raise OSError('требуется локальный NTFS в Windows')
+            if on_valid_directory is not None:
+                on_valid_directory()
+            ctx.check_cancelled()
+            recovery = RecoveryStore(target_dir, diagnostic=diagnostic)
+            if recovery_session.enter_context(recovery.session()):
+                recover_renames(recovery, ctx, interactor, diagnostic=diagnostic)
+            ctx.check_cancelled()
+            if not diagnostic:
+                ctx.recovery = recovery
     except OSError as exc:
         interactor.display_error(f'{target_dir}: обработка остановлена: {exc}')
         log_operation('recovery', target_dir, 'отказ', str(exc), proposed=diagnostic)
@@ -150,11 +181,15 @@ def _process(
     interactor: UserInteractor,
 ) -> bool:
     interactor.display('5/5 Сканирование и исходное состояние...')
-    files = get_audio_files(target_dir, ctx, interactor)
+    with report.progress('scan'):
+        ctx.check_cancelled()
+        files = get_audio_files(target_dir, ctx, interactor)
+        if files is not None:
+            interactor.display('Снимаю исходное состояние файлов (SHA-256 и теги)...')
+            report.start(target_dir, ctx.cancellation_checkpoint)
+    ctx.check_cancelled()
     if files is None:
         return False
-    interactor.display('Снимаю исходное состояние файлов (SHA-256 и теги)...')
-    report.start(target_dir)
 
     total = len(files)
     stats = get_format_stats(files)
@@ -236,6 +271,7 @@ def get_audio_files(
 
     files = []
     for path in entries:
+        ctx.check_cancelled()
         if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
             continue
         try:

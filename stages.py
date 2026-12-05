@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from cleanup_interaction import ask_cleanup, numbered_options
 from config import (
     FEAT_VARIANTS_PATTERN,
     INVALID_FILENAME_CHARS,
@@ -11,7 +12,7 @@ from config import (
 from context import SessionContext
 from file_operations import FileExecutor
 from file_state import OperationResult, OperationStatus
-from interactor import UserInteractor, prompt_command
+from interactor import UserInteractor
 from naming import (
     build_safe_filename,
     feat_filename_stems,
@@ -62,7 +63,12 @@ def process_rename_batch(
         return files
 
     labels = [f'{f.name}  ->  {transform(f.stem)}{f.suffix}' for f in candidates]
-    idx = select_indices(labels, f'Найдено {len(candidates)} {description}', interactor)
+    idx = select_indices(
+        labels,
+        f'Найдено {len(candidates)} {description}',
+        interactor,
+        paths=tuple(candidates),
+    )
     chosen = {candidates[i] for i in idx}
 
     new_files = []
@@ -175,6 +181,7 @@ class JunkCleaningStage:
             [f.name for f, *_ in candidates],
             'Какие файлы очистить?',
             interactor,
+            paths=tuple(f for f, *_ in candidates),
         )
 
         cleaned_count = 0
@@ -416,6 +423,7 @@ class TagRenamingStage:
             [f.name for f, *_ in feat_candidates],
             '\nКакие файлы нормализовать?',
             interactor,
+            paths=tuple(f for f, *_ in feat_candidates),
         )
 
         normalized_count = 0
@@ -471,6 +479,7 @@ class TagRenamingStage:
             [f.name for f, *_ in sep_candidates],
             '\nКакие файлы нормализовать?',
             interactor,
+            paths=tuple(f for f, *_ in sep_candidates),
         )
 
         normalized_count = 0
@@ -616,10 +625,13 @@ class TagRenamingStage:
                         parse_artist_title(f.stem), parse_artist_title(proposed)
                     )
                 ):
-                    choice = prompt_command(
+                    choice = ask_cleanup(
                         interactor,
                         f'{f.name} → {new_name}: убрать цифру из исполнителя? (y/n) [n]: ',
                         default='n',
+                        kind='artist_digit',
+                        options=(('y', new_name), ('n', f.name)),
+                        paths=(f,),
                     )
                     if choice in ('y', 'yes', 'д', 'да'):
                         confirmed.append((position, f, new_name))
@@ -650,6 +662,7 @@ class TagRenamingStage:
                 labels,
                 f'Найдено {len(safe_candidates)} файлов для переименования по тегам (названия совпадают)',
                 interactor,
+                paths=tuple(f for _, f, _ in safe_candidates),
             )
 
             confirmed.extend(safe_candidates[i] for i in selected_indices)
@@ -708,11 +721,18 @@ class TagRenamingStage:
         interactor.display('Разная пунктуация в уточнениях:')
         for _, path, name in candidates:
             interactor.display(f'  {path.name} → {name}')
-        choice = prompt_command(
+        choice = ask_cleanup(
             interactor,
             'Enter или t — написание из тегов для всей показанной группы, '
             'n — оставить все имена, i — выбирать по файлам: ',
             default='t',
+            kind='qualifier_group',
+            options=(
+                ('t', 'Использовать написание из тегов'),
+                ('n', 'Оставить имена'),
+                ('i', 'Выбрать по файлам'),
+            ),
+            paths=tuple(path for _, path, _ in candidates),
         )
         actions = {
             't': 'написание из тегов',
@@ -728,10 +748,13 @@ class TagRenamingStage:
             apply = choice == 't'
             if choice == 'i':
                 apply = (
-                    prompt_command(
+                    ask_cleanup(
                         interactor,
                         f'{path.name} → {name}: t — из тегов, Enter — оставить имя: ',
                         default='n',
+                        kind='qualifier_name',
+                        options=(('t', name), ('n', path.name)),
+                        paths=(path,),
                     )
                     == 't'
                 )
@@ -895,10 +918,13 @@ class TagRenamingStage:
                     else 'обновить теги из имён'
                 )
 
-                choice = prompt_command(
+                choice = ask_cleanup(
                     interactor,
                     f"\nПрименить '{action_name}' ко всей группе? (y/n) [y]: ",
                     default='y',
+                    kind='mismatch_group',
+                    options=(('y', action_name), ('n', 'Пропустить группу')),
+                    paths=tuple(path for path, *_ in categorized[cat_key]),
                 )
 
                 if choice in ('', 'y', 'yes', 'д', 'да'):
@@ -972,10 +998,22 @@ class TagRenamingStage:
                                 f'      → Если f: {parsed[0]} - {parsed[1]}'
                             )
 
-                    choice = prompt_command(
+                    choice = ask_cleanup(
                         interactor,
                         f'      Действие [t/f/n] ({last_action}): ',
                         default=last_action,
+                        kind='name_tag_mismatch',
+                        options=(
+                            ('t', f'Имя из тегов: {current_new_name}'),
+                            (
+                                'f',
+                                f'Теги из имени: {" - ".join(parsed)}'
+                                if parsed
+                                else 'Теги из имени',
+                            ),
+                            ('n', 'Пропустить'),
+                        ),
+                        paths=(f,),
                     )
 
                     if choice == last_action and not choice:
@@ -1068,8 +1106,13 @@ class TagRenamingStage:
                     raw_name.replace('/', '_'), path.stem, raw_name
                 )
                 interactor.display(f'  {path.name} → {proposed}{path.suffix}')
-            choice = prompt_command(
-                interactor, '  1 — заменить, n — пропустить [1]: ', default='1'
+            choice = ask_cleanup(
+                interactor,
+                '  1 — заменить, n — пропустить [1]: ',
+                kind='qualifier_slash',
+                default='1',
+                options=(('1', 'Заменить слэш на _'), ('n', 'Пропустить')),
+                paths=tuple(path for path, _, _ in examples),
             )
             return ('replace', {'char': '_'}) if choice == '1' else ('skip', {})
 
@@ -1118,7 +1161,21 @@ class TagRenamingStage:
             interactor.display('  3. Ввести имя вручную для каждого файла')
             interactor.display('  4. Пропустить все файлы')
 
-            choice = prompt_command(interactor, '  Выберите вариант [1]: ', default='1')
+            choice = ask_cleanup(
+                interactor,
+                '  Выберите вариант [1]: ',
+                kind='bilingual_title',
+                default='1',
+                options=numbered_options(
+                    (
+                        'Оставить первое название',
+                        'Оставить второе название',
+                        'Ввести имена вручную',
+                        'Пропустить все файлы',
+                    )
+                ),
+                paths=tuple(path for path, _, _ in examples),
+            )
 
             try:
                 idx = int(choice or '1')
@@ -1139,7 +1196,20 @@ class TagRenamingStage:
             interactor.display('  2. Ввести имя вручную для каждого файла')
             interactor.display('  3. Пропустить все файлы')
 
-            choice = prompt_command(interactor, '  Выберите вариант [1]: ', default='1')
+            choice = ask_cleanup(
+                interactor,
+                '  Выберите вариант [1]: ',
+                kind='artist_filename',
+                default='1',
+                options=numbered_options(
+                    (
+                        'Использовать предложенное имя',
+                        'Ввести имена вручную',
+                        'Пропустить все файлы',
+                    )
+                ),
+                paths=tuple(path for path, _, _ in examples),
+            )
 
             try:
                 idx = int(choice or '1')
@@ -1158,7 +1228,21 @@ class TagRenamingStage:
         interactor.display('  3. Ввести имя вручную для каждого файла')
         interactor.display('  4. Пропустить все файлы')
 
-        choice = prompt_command(interactor, '  Выберите вариант [1]: ', default='1')
+        choice = ask_cleanup(
+            interactor,
+            '  Выберите вариант [1]: ',
+            kind='invalid_filename_group',
+            default='1',
+            options=numbered_options(
+                (
+                    f"Удалить '{chars_str}'",
+                    f"Заменить '{chars_str}' на '-'",
+                    'Ввести имена вручную',
+                    'Пропустить все файлы',
+                )
+            ),
+            paths=tuple(path for path, _, _ in examples),
+        )
 
         try:
             idx = int(choice or '1')
@@ -1260,6 +1344,7 @@ class TagWritingStage:
             labels,
             f'Найдено {len(tags_to_write)} файлов с корректным именем и незаполненными тегами. Записать теги?',
             interactor,
+            paths=tuple(f for f, *_ in tags_to_write),
         )
 
         written_count = 0
@@ -1411,8 +1496,18 @@ class ArtistNormalizationStage:
             for i, (artist, count) in enumerate(sorted_artists, 1):
                 interactor.display(f'  {i}. {artist} ({count} файлов)')
 
-            choice = prompt_command(
-                interactor, 'Выберите номер варианта (n - пропустить) [1]: '
+            choice = ask_cleanup(
+                interactor,
+                'Выберите номер варианта (n - пропустить) [1]: ',
+                kind='artist_spelling',
+                default='1',
+                cli_default='',
+                options=(
+                    *numbered_options(
+                        f'{artist} ({count} файлов)' for artist, count in sorted_artists
+                    ),
+                    ('n', 'Пропустить'),
+                ),
             )
             if choice in ('n', 'no', 'н', 'нет'):
                 continue
@@ -1560,6 +1655,7 @@ class ManualInputStage:
             [f.name for f, _ in candidates],
             f'Найдено {len(candidates)} файлов с незаполненными тегами. Заполнить вручную?',
             interactor,
+            paths=tuple(f for f, _ in candidates),
         )
 
         for i in selected_indices:
@@ -1574,14 +1670,22 @@ class ManualInputStage:
             if not artist:
                 title_label = 'Название из тега' if tags.title else 'Название из имени'
                 interactor.display(f'  {title_label}: {title}')
-                artist = interactor.prompt(
-                    '  Введите исполнителя (Enter - пропустить): '
+                artist = ask_cleanup(
+                    interactor,
+                    '  Введите исполнителя (Enter - пропустить): ',
+                    kind='artist',
+                    paths=(f,),
+                    input_kind='text',
                 ).strip()
             if not artist:
                 continue
             if not tags.title and (tags.artist or not title):
-                title = interactor.prompt(
-                    '  Введите название (Enter - пропустить): '
+                title = ask_cleanup(
+                    interactor,
+                    '  Введите название (Enter - пропустить): ',
+                    kind='title',
+                    paths=(f,),
+                    input_kind='text',
                 ).strip()
             if not title:
                 continue

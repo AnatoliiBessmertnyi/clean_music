@@ -11,7 +11,8 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from types import TracebackType
 from typing import override
 from uuid import uuid4
 
+from cleanup_interaction import CleanupCancelledError, EventHandler, StageEvent
 from config import SUPPORTED_EXTENSIONS
 from file_state import FileIdentity, check_directory, regular_file_info
 from interactor import UserInteractor
@@ -155,12 +157,14 @@ class RunReport:
         dry_run: bool,
         *,
         interactor: UserInteractor | None = None,
+        on_event: EventHandler | None = None,
     ) -> None:
         directory.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%S.%fZ')
         self.path = directory / f'run-{stamp}-{uuid4().hex[:8]}.log'
         self.dry_run = dry_run
         self._interactor = interactor
+        self._on_event = on_event
         self._handler = _ReportHandler(self.path, mode='x', encoding='utf-8')
         self._handler.structured_offsets = set()
         self._handler.setFormatter(
@@ -209,11 +213,15 @@ class RunReport:
             raise
         return self
 
-    def start(self, directory: Path) -> None:
+    def start(
+        self, directory: Path, check_cancelled: Callable[[], None] | None = None
+    ) -> None:
         self._directory = directory.absolute()
         logger.info('Выбранная папка: %s', self._directory)
         logger.info('Снимаю исходное состояние (SHA-256 и теги с диска).')
         for path in self._audio_entries():
+            if check_cancelled is not None:
+                check_cancelled()
             snapshot = snapshot_file(path, TagRepository())
             self._before[snapshot.path] = snapshot
             self._current_paths[snapshot.path] = snapshot.path
@@ -274,9 +282,8 @@ class RunReport:
                     for original, snapshot in self._before.items()
                     if snapshot.identity == operation.identity
                 )
-        self.operations.append(
-            replace(operation, originals=originals, stage=self.stage)
-        )
+        observed = replace(operation, originals=originals, stage=self.stage)
+        self.operations.append(observed)
         if (
             operation.kind == 'rename'
             and operation.result == 'ПРЕДЛОЖЕНИЕ'
@@ -286,6 +293,40 @@ class RunReport:
             self._proposed_paths[os.path.normcase(operation.target)] = originals
         elif operation.kind == 'duplicate_delete' and operation.result == 'ПРЕДЛОЖЕНИЕ':
             self._proposed_paths.pop(path, None)
+        self._notify(observed)
+
+    def _notify(self, event: StageEvent | Operation) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(event)
+            except Exception:
+                logger.exception('Не удалось передать событие очистки')
+
+    @contextmanager
+    def progress(
+        self,
+        phase: str,
+        name: str = '',
+        *,
+        index: int | None = None,
+        total: int | None = None,
+    ) -> Iterator[None]:
+        previous_stage = self.stage
+        self.stage = name or phase
+        event = StageEvent(phase, 'started', self.stage, index, total)
+        try:
+            self._notify(event)
+            yield
+        except CleanupCancelledError:
+            self._notify(replace(event, state='cancelled'))
+            raise
+        except BaseException:
+            self._notify(replace(event, state='failed'))
+            raise
+        else:
+            self._notify(replace(event, state='completed'))
+        finally:
+            self.stage = previous_stage
 
     def _write_json(self, label: str, data: object) -> None:
         logger.info(
@@ -409,7 +450,10 @@ class RunReport:
     ) -> None:
         compact = False
         try:
-            if exc is not None:
+            cancelled = isinstance(exc, CleanupCancelledError)
+            if cancelled:
+                logger.info('Очистка отменена; выполняю сверку.')
+            elif exc is not None:
                 logger.error(
                     'Запуск прерван: %s',
                     exc_type.__name__ if exc_type else '',
@@ -420,7 +464,8 @@ class RunReport:
             self.processing_seconds = time.perf_counter() - self._started
             verification_started = time.perf_counter()
             try:
-                self.finish()
+                with self.progress('verification'):
+                    self.finish()
             except (Exception, KeyboardInterrupt) as final_error:
                 self.verification_complete = False
                 logger.exception('Итоговая сверка неполна: %s', final_error)
@@ -434,7 +479,7 @@ class RunReport:
             )
             logger.info(
                 '=== КОНЕЦ ОТЧЁТА; статус запуска: %s; полная сверка: %s ===',
-                'завершён' if exc is None else 'прерван',
+                'отменён' if cancelled else 'завершён' if exc is None else 'прерван',
                 self.verification_complete,
             )
             compact = exc is None and self.verification_complete

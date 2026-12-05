@@ -3,6 +3,7 @@
 import re
 from abc import ABC, abstractmethod
 
+from cleanup_interaction import ask_cleanup
 from config import INVALID_FILENAME_CHARS
 from interactor import UserInteractor
 from naming import split_qualifiers, title_separator
@@ -82,8 +83,11 @@ class ManualInputStrategy(SanitizationStrategy):
     def apply(self, raw_name: str, invalid_chars: set[str]) -> str | None:
         self.interactor.display(f'\n  Файл: {self.filename}')
         self.interactor.display(f'  Предлагаемое: {raw_name}')
-        custom = self.interactor.prompt(
-            '  Введите имя (без расширения, пустой ввод - пропустить): '
+        custom = ask_cleanup(
+            self.interactor,
+            '  Введите имя (без расширения, пустой ввод - пропустить): ',
+            kind='filename',
+            input_kind='text',
         ).strip()
 
         if not custom:

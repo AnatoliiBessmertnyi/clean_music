@@ -2,7 +2,7 @@
 
 import os
 import stat
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import BinaryIO
@@ -59,9 +59,13 @@ def remove_exact_copies(
     expected: Mapping[Path, Stamp],
     registry: FileRegistry,
     repo: TagRepository,
+    *,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> Generator[tuple[Path, OperationStatus, str]]:
     """Держит защиту всей группы и прекращает удаление при первом сбое."""
     folder = winner.parent.absolute()
+    if check_cancelled is not None:
+        check_cancelled()
     opened: dict[Path, tuple[int, BinaryIO]] = {}
     with ExitStack() as stack:
         try:
@@ -114,6 +118,8 @@ def remove_exact_copies(
             return
 
         for copy in copies:
+            if check_cancelled is not None:
+                check_cancelled()
             handle, stream = opened[copy]
             try:
                 status, reason = compare_streams(opened[winner][1], stream)
@@ -122,6 +128,8 @@ def remove_exact_copies(
                 require_path_binding(folder, directory, directory=True)
                 _verify(winner, opened[winner], expected[winner])
                 _verify(copy, opened[copy], expected[copy])
+                if check_cancelled is not None:
+                    check_cancelled()
                 delete_open_file(handle)
             except OSError as exc:
                 yield copy, OperationStatus.ERROR, str(exc)

@@ -5,7 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -178,6 +178,8 @@ def test_group_rechecks_before_any_deletion(
         expected: dict[Path, duplicate_removal.Stamp],
         registry: FileRegistry,
         tags: TagRepository,
+        *,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> Generator[tuple[Path, OperationStatus, str]]:
         if failure == 'replace':
             c.rename(original)
@@ -190,9 +192,25 @@ def test_group_rechecks_before_any_deletion(
             Path(f'{c}:unique').write_bytes(b'unique')
         if failure == 'access':
             with duplicate_removal.guarded_file(c, exclusive=True):
-                yield from real_remove(group, winner, copies, expected, registry, tags)
+                yield from real_remove(
+                    group,
+                    winner,
+                    copies,
+                    expected,
+                    registry,
+                    tags,
+                    check_cancelled=check_cancelled,
+                )
         else:
-            yield from real_remove(group, winner, copies, expected, registry, tags)
+            yield from real_remove(
+                group,
+                winner,
+                copies,
+                expected,
+                registry,
+                tags,
+                check_cancelled=check_cancelled,
+            )
 
     monkeypatch.setattr(pipeline_utils, 'remove_exact_copies', intervene)
     pipeline_utils.process_duplicates(paths, ctx, repo, ui)

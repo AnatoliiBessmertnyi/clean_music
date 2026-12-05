@@ -234,6 +234,7 @@ def recover_renames(
 
     records: list[tuple[Path, RenameIntent | TagIntent]] = []
     for record in store.records():
+        ctx.check_cancelled()
         try:
             data = store.read(record)
             if data.get('kind') == 'tags':
@@ -245,6 +246,7 @@ def recover_renames(
         except (OSError, ValueError) as exc:
             raise OSError(f'{record}: границы операции неизвестны ({exc})') from exc
     for record, intent in records:
+        ctx.check_cancelled()
         try:
             if isinstance(intent, TagIntent):
                 settle_tags(store, record, intent, diagnostic=diagnostic)
