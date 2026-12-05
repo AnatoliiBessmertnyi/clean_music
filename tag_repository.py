@@ -5,22 +5,90 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from os import fstat, stat_result
+from os import path as os_path
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from mutagen import FileType, MutagenError
 from mutagen.asf import ASF, ASFBaseAttribute
 from mutagen.flac import FLAC
-from mutagen.id3 import TIT2, TPE1
+from mutagen.id3 import ID3, TIT2, TPE1, TYER, ID3NoHeaderError
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4
 from mutagen.oggvorbis import OggVorbis
 
 from file_state import OperationResult, OperationStatus
-from id3v23 import id3_tag_digest
+from id3v23 import id3_tag_digest, id3v1_trailer
 from report_events import log_operation
 
 logger = logging.getLogger('clean_music')
+
+_EXPORT_TEXT_FRAMES = ('TPE1', 'TIT2', 'TALB', 'TPE2', 'TRCK', 'TPOS', 'TYER', 'TCON')
+_EXPORT_COVER_TYPES = {'image/jpeg', 'image/png'}
+
+
+def _export_tag_values(
+    tags: ID3,
+) -> tuple[dict[str, tuple[str, ...]], set[tuple[str, int, str, bytes]]]:
+    text = {key: tuple(tags[key].text) for key in _EXPORT_TEXT_FRAMES if key in tags}
+    pictures = {
+        (frame.mime, int(frame.type), frame.desc, frame.data)
+        for frame in tags.getall('APIC')
+    }
+    return text, pictures
+
+
+def transfer_export_metadata(source: Path, work_copy: Path) -> None:
+    """Записывает и проверяет теги рабочей MP3-копии, при отказе поднимает OSError."""
+    try:
+        with source.open('rb') as stream:
+            if os_path.samestat(fstat(stream.fileno()), work_copy.stat()):
+                raise OSError('рабочая копия совпадает с исходным MP3')
+            has_id3v2 = stream.read(3) == b'ID3'
+            stream.seek(0)
+            try:
+                original = ID3(stream, translate=False, v2_version=3)
+            except ID3NoHeaderError:
+                if has_id3v2:
+                    raise
+                stream.seek(0)
+                MP3(stream)
+                original = ID3()
+            if has_id3v2 and original.version[0] != 2:
+                raise OSError('не удалось прочитать исходный ID3v2')
+
+        export = ID3()
+        for key in _EXPORT_TEXT_FRAMES:
+            if key in original:
+                export.add(original[key])
+        if 'TDRC' in original:
+            years = [
+                f'{date.year:04d}'
+                for date in original['TDRC'].text
+                if date.year is not None
+            ]
+            if years:
+                export.add(TYER(encoding=1, text=years))
+        for picture in original.getall('APIC'):
+            if picture.mime.lower() in _EXPORT_COVER_TYPES:
+                export.add(picture)
+
+        expected = _export_tag_values(export)
+        with work_copy.open('r+b') as stream:
+            # Mutagen сохраняет списки значений через NUL при v23_sep=None.
+            export.save(stream, v1=0, v2_version=3, v23_sep=None)
+        with work_copy.open('rb') as stream:
+            written = ID3(stream, translate=False, load_v1=False)
+            if (
+                written.version != (2, 3, 0)
+                or id3v1_trailer(stream)
+                or written.unknown_frames
+                or written.keys() != export.keys()
+                or _export_tag_values(written) != expected
+            ):
+                raise OSError('проверка метаданных экспортной MP3-копии не пройдена')
+    except (MutagenError, ValueError) as exc:
+        raise OSError('не удалось перенести метаданные экспортной MP3-копии') from exc
 
 
 @dataclass(frozen=True)
