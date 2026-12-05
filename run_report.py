@@ -20,6 +20,7 @@ from types import TracebackType
 from typing import override
 from uuid import uuid4
 
+from audio_verification import FFMPEG_CREATION_FLAGS
 from cleanup_interaction import CleanupCancelledError, EventHandler, StageEvent
 from config import SUPPORTED_EXTENSIONS
 from file_state import FileIdentity, check_directory, regular_file_info
@@ -91,6 +92,7 @@ def _git_commit() -> str:
             timeout=2,
             check=True,
             stdin=subprocess.DEVNULL,
+            creationflags=FFMPEG_CREATION_FLAGS,
         )
         value = result.stdout.strip()
         if len(value) in (40, 64) and all(char in '0123456789abcdef' for char in value):

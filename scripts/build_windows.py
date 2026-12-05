@@ -15,8 +15,12 @@ def main() -> None:
     revision = subprocess.check_output(
         ['git', 'rev-parse', '--verify', 'HEAD'], cwd=root, text=True
     ).strip()
-    if subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], cwd=root).returncode:
-        raise SystemExit('Commit tracked changes before building.')
+    if subprocess.check_output(
+        ['git', 'status', '--porcelain', '--untracked-files=normal'], cwd=root
+    ):
+        raise SystemExit(
+            'Build requires a clean working tree, including untracked files.'
+        )
 
     build = root / 'build' / 'windows-package'
     dist = root / 'dist' / 'windows-package'
