@@ -271,6 +271,22 @@ def guarded_directory(path: Path) -> Iterator[int]:
         yield handle
 
 
+@contextmanager
+def guard_work_name(path: Path, identity: FileIdentity) -> Iterator[None]:
+    """Удерживает имя рабочей копии, разрешая FFmpeg и Mutagen писать в неё."""
+    handle = _open(
+        path, 0x80, 3
+    )  # FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE
+    try:
+        require_path_binding(path, handle)
+        info = regular_file_info(path)
+        if (info.st_dev, info.st_ino) != identity:
+            raise OSError('рабочий файл подменён')
+        yield
+    finally:
+        _close(handle)
+
+
 def read_attributes(
     handle: int, stream: BinaryIO, *, zone_path: Path | None = None
 ) -> Attributes:

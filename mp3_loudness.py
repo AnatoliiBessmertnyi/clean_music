@@ -129,60 +129,72 @@ def _measure(ffmpeg: str, path: Path, *, source: bool) -> Loudness:
 
 def normalize_mp3(source: Path, work_directory: Path) -> NormalizedMP3:
     """Создаёт проверенную рабочую копию. Вызывающий код отвечает за её удаление."""
+    ffmpeg, original = _measure_source(source)
+    descriptor, name = tempfile.mkstemp(dir=work_directory, suffix='.mp3')
+    path = Path(name)
+    os.close(descriptor)
+    try:
+        return _encode(ffmpeg, source, path, original)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def normalize_mp3_into(source: Path, path: Path) -> NormalizedMP3:
+    """Кодирует и проверяет MP3 в рабочем файле вызывающего кода."""
+    ffmpeg, original = _measure_source(source)
+    return _encode(ffmpeg, source, path, original)
+
+
+def _measure_source(source: Path) -> tuple[str, Loudness]:
     ffmpeg = find_ffmpeg_tool('ffmpeg')
     if ffmpeg is None:
         raise LoudnessError(LoudnessFailure.UNVERIFIED, 'FFmpeg не найден в PATH')
     with source.open('rb'):
         pass
-    original = _measure(ffmpeg, source, source=True)
+    return ffmpeg, _measure(ffmpeg, source, source=True)
+
+
+def _encode(ffmpeg: str, source: Path, path: Path, original: Loudness) -> NormalizedMP3:
     target_gain = _TARGET_LUFS - original.integrated_lufs
     gain_db = min(target_gain, _PEAK_LIMIT_DBTP - original.true_peak_dbtp)
 
-    descriptor, name = tempfile.mkstemp(dir=work_directory, suffix='.mp3')
-    path = Path(name)
-    os.close(descriptor)
-    try:
-        for attempt in range(1, _MAX_ATTEMPTS + 1):
-            encoded = _run(
-                ffmpeg,
-                source,
-                '-af',
-                f'volume={gain_db:.9f}dB:precision=double',
-                '-map_metadata',
-                '-1',
-                '-c:a',
-                'libmp3lame',
-                '-b:a',
-                '320k',
-                '-ar',
-                '44100',
-                '-f',
-                'mp3',
-                '-y',
-                str(path.absolute()),
-            )
-            if encoded.returncode:
-                raise LoudnessError(
-                    LoudnessFailure.UNVERIFIED,
-                    f'FFmpeg не смог закодировать MP3: {encoded.stderr}',
-                )
-            output = _measure(ffmpeg, path, source=False)
-            excess = output.true_peak_dbtp - _PEAK_LIMIT_DBTP
-            if excess > 0:
-                gain_db -= excess + _PEAK_RETRY_MARGIN_DB
-                continue
-            deviation = output.integrated_lufs - _TARGET_LUFS
-            peak_limited = gain_db < target_gain
-            if abs(deviation) <= _TOLERANCE_LU or (
-                peak_limited and deviation < -_TOLERANCE_LU
-            ):
-                return NormalizedMP3(
-                    path, original, output, gain_db, attempt, peak_limited
-                )
-            break
-        raise LoudnessError(
-            LoudnessFailure.UNVERIFIED, 'Итоговая громкость или потолок не подтверждены'
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        encoded = _run(
+            ffmpeg,
+            source,
+            '-af',
+            f'volume={gain_db:.9f}dB:precision=double',
+            '-map_metadata',
+            '-1',
+            '-c:a',
+            'libmp3lame',
+            '-b:a',
+            '320k',
+            '-ar',
+            '44100',
+            '-f',
+            'mp3',
+            '-y',
+            str(path.absolute()),
         )
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+        if encoded.returncode:
+            raise LoudnessError(
+                LoudnessFailure.UNVERIFIED,
+                f'FFmpeg не смог закодировать MP3: {encoded.stderr}',
+            )
+        output = _measure(ffmpeg, path, source=False)
+        excess = output.true_peak_dbtp - _PEAK_LIMIT_DBTP
+        if excess > 0:
+            gain_db -= excess + _PEAK_RETRY_MARGIN_DB
+            continue
+        deviation = output.integrated_lufs - _TARGET_LUFS
+        peak_limited = gain_db < target_gain
+        if abs(deviation) <= _TOLERANCE_LU or (
+            peak_limited and deviation < -_TOLERANCE_LU
+        ):
+            return NormalizedMP3(path, original, output, gain_db, attempt, peak_limited)
+        break
+    raise LoudnessError(
+        LoudnessFailure.UNVERIFIED, 'Итоговая громкость или потолок не подтверждены'
+    )
