@@ -110,15 +110,20 @@ def iter_export_mp3s(
     *,
     on_skip: Callable[[Path, str], None] | None = None,
     on_error: Callable[[Path, OSError], None] | None = None,
+    checkpoint: Callable[[], None] | None = None,
 ) -> Iterator[Path]:
     """Возвращает относительные пути обычных MP3 из дерева источника."""
     source = _absolute_root(source)
     directories = [source]
     while directories:
+        if checkpoint is not None:
+            checkpoint()
         directory = directories.pop()
         with guarded_directory(directory), os.scandir(directory) as entries:
             files = []
             for entry in entries:
+                if checkpoint is not None:
+                    checkpoint()
                 path = Path(entry.path)
                 try:
                     info = entry_info(path)
