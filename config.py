@@ -14,7 +14,8 @@ JUNK_KEYWORDS: list[str] = [
 # Динамически строим паттерн из списка ключевых слов
 _junk_keywords_regex = '|'.join(JUNK_KEYWORDS)
 JUNK_PATTERN = re.compile(
-    r'\s*[\(\[][^)\]]*(?:' + _junk_keywords_regex + r')[^)\]]*[\)\]]', re.IGNORECASE
+    r'\s*(?:\[Новый Рэп\]|[\(\[][^)\]]*(?:' + _junk_keywords_regex + r')[^)\]]*[\)\]])',
+    re.IGNORECASE,
 )
 
 NAME_PATTERN = re.compile(r'^(.+?)\s+[-–—]\s+(.+)$')
