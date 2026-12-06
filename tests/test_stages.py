@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 import stages
+from catalog_lookup import SearchCandidate
 from cleanup_interaction import Answer, CleanupInteractor, Question
 from context import SessionContext
 from file_operations import FileExecutor
@@ -349,6 +350,76 @@ def test_deep_reviews_disagreements_before_applying(
     expected = [tmp_path / 'Different - Song.mp3', *files[1:]] if confirm else files
     assert result == expected
     assert all(path.exists() for path in files)
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize(
+    ('dry_run', 'confirm'),
+    [(True, False), (True, True), pytest.param(False, True, marks=windows)],
+)
+def test_deep_catalog_fill_requires_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool, confirm: bool
+) -> None:
+    from time import monotonic, sleep
+
+    import deep_review
+    from audio_verification import audio_signature, find_ffprobe
+    from catalog_lookup import LookupBatch, SearchTerm
+
+    path = tmp_path / 'Artist - Fixture Song.mp3'
+    ctx = SessionContext(dry_run=dry_run, debug=False, deep=True, target_dir=tmp_path)
+    if dry_run:
+        path.write_bytes(b'synthetic')
+        repo: TagRepository = MemoryRepository()
+        repo.simulate_update_tags(path, 'Artist', '')
+    else:
+        synthetic_audio(path, artist='Artist', title='')
+        repo = TagRepository()
+    before_bytes = path.read_bytes()
+    signature = None if dry_run else audio_signature(find_ffprobe(), path)
+    ui = Interactor()
+    admit(ctx, path)
+    fetch = Mock(
+        return_value=(
+            SearchCandidate('Artist', 'Fixture Song', 'Fixture album', None, ''),
+        )
+    )
+    monkeypatch.setattr(
+        deep_review, 'LookupBatch', lambda files: LookupBatch(files, fetch=fetch)
+    )
+
+    def ask(question: Question, _stop: Event) -> Answer:
+        assert repo.get_tags(path).tags == AudioTags('Artist', '')
+        if question.kind == 'mismatch_review':
+            fetch.assert_not_called()
+            assert question.lookup is not None
+            assert question.lookup.start((0,))
+            deadline = monotonic() + 2
+            while question.lookup.pending and monotonic() < deadline:
+                question.lookup.poll()
+                sleep(0.005)
+            assert question.lookup.results[0].values == (('Artist', 'Fixture Song'),)
+            return Answer(('c1',))
+        assert question.kind == 'mismatch_review_confirm'
+        return Answer('y' if confirm else 'n')
+
+    stage = stages.TagRenamingStage()
+    with ExitStack() as stack:
+        if not dry_run:
+            ctx.recovery = RecoveryStore(tmp_path)
+            stack.enter_context(ctx.recovery.session())
+        assert stage.execute(
+            [path], ctx, repo, CleanupInteractor(ui, Event(), ask)
+        ) == [path]
+    assert fetch.call_args.args[0] == SearchTerm('Fixture Song', 'Artist')
+    assert repo.get_tags(path).tags == AudioTags(
+        'Artist', 'Fixture Song' if confirm else ''
+    )
+    if dry_run:
+        assert path.read_bytes() == before_bytes
+    else:
+        assert path.read_bytes() != before_bytes
+        assert audio_signature(find_ffprobe(), path) == signature
 
 
 @pytest.mark.usefixtures('model_platform_guard')

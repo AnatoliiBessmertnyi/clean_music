@@ -2,12 +2,13 @@
 
 from pathlib import Path
 
-from cleanup_interaction import ReviewRow, ask_cleanup, review_cleanup
+from cleanup_interaction import ask_cleanup
 from config import (
     FEAT_VARIANTS_PATTERN,
     INVALID_FILENAME_CHARS,
 )
 from context import SessionContext
+from deep_review import review_deep
 from file_operations import FileExecutor
 from file_state import OperationResult, OperationStatus
 from filename_choices import (
@@ -616,9 +617,6 @@ class TagRenamingStage:
         mismatch_candidates: list[tuple[Path, str, str]] = getattr(
             self, '_pending_mismatches', []
         )
-        if not mismatch_candidates:
-            return files
-
         # Фильтруем несуществующие и уже корректные
         active_mismatch: list[tuple[Path, str, str]] = []
         for f, file_title, _old_new_name in mismatch_candidates:
@@ -651,7 +649,7 @@ class TagRenamingStage:
 
             active_mismatch.append((f, file_title, current_new_name))
 
-        if not active_mismatch:
+        if not active_mismatch and not ctx.deep:
             return files
 
         renamed_paths: dict[Path, Path] = {}
@@ -728,72 +726,6 @@ class TagRenamingStage:
             if not categorized[cat_key]:
                 continue
             if cat_key == 'E' and ctx.deep:
-                rows: list[ReviewRow] = []
-                tags_from_names: dict[Path, tuple[str, str]] = {}
-                targets: dict[Path, str] = {}
-                for f, _, new_name, artist, title in categorized[cat_key]:
-                    expected = expected_by_path[f]
-                    original = expected.complete_tags
-                    assert original is not None
-                    description = f'{original.artist} - {original.title}'
-                    refusal = self._protected_mismatches.get(f) or ctx.get_block_reason(
-                        f
-                    )
-                    if refusal:
-                        rows.append(ReviewRow(f, f'{description}\n{refusal}', ()))
-                        continue
-                    label = f'Имя: {f.name} → {new_name}'
-                    if (artist, title) != (original.artist, original.title):
-                        label += f'; теги: {description} → {artist} - {title}'
-                    actions = [('t', label)]
-                    targets[f] = new_name
-                    parsed = tags_from_filename(
-                        f.stem, artist, title, repair_brackets=False
-                    )
-                    if parsed and parsed != (original.artist, original.title):
-                        tags_from_names[f] = parsed
-                        actions.append(
-                            ('f', f'Теги: {description} → {" - ".join(parsed)}')
-                        )
-                    rows.append(ReviewRow(f, description, tuple(actions)))
-
-                selected = review_cleanup(interactor, tuple(rows))
-                if not selected:
-                    continue
-                summary = '\n'.join(
-                    f'{index + 1}. {row.path.name} | {dict(row.actions)[selected[index]]}'
-                    for index, row in enumerate(rows)
-                    if index in selected
-                )
-                if (
-                    ask_cleanup(
-                        interactor,
-                        f'{summary}\nПрименить выбранные правки? (y/n) [n]: ',
-                        description='Применить выбранные правки?\n' + summary,
-                        kind='mismatch_review_confirm',
-                        default='n',
-                        options=(('y', 'Применить'), ('n', 'Пропустить все')),
-                    )
-                    != 'y'
-                ):
-                    continue
-
-                for index, row in enumerate(rows):
-                    if index not in selected:
-                        continue
-                    f = row.path
-                    expected = expected_by_path[f]
-                    latest = repo.get_tags(f)
-                    if latest != expected or latest.stamp != expected.stamp:
-                        interactor.display(
-                            f'{f.name}: файл изменился, правка пропущена'
-                        )
-                    elif selected[index] == 't':
-                        rename_by_tags(f, targets[f])
-                    else:
-                        self._use_filename_tags(
-                            f, *tags_from_names[f], ctx, repo, interactor, expected
-                        )
                 continue
 
             interactor.display(f'\n{"=" * 60}')
@@ -956,6 +888,22 @@ class TagRenamingStage:
                             ctx.log_debug(f'Теги обновлены из имени: {f.name}')
                     else:
                         interactor.display(f'      Пропущен: {f.name}')
+
+        current_files = [renamed_paths.get(path, path) for path in files]
+        if ctx.deep:
+            review_deep(
+                categorized['E'],
+                current_files,
+                expected_by_path,
+                ctx,
+                repo,
+                interactor,
+                self._protected_mismatches,
+                rename_by_tags,
+                lambda path, values, expected: self._use_filename_tags(
+                    path, *values, ctx, repo, interactor, expected
+                ),
+            )
 
         return [renamed_paths.get(path, path) for path in files]
 

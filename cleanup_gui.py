@@ -16,6 +16,7 @@ from PySide6.QtCore import (  # type: ignore[import-not-found]
     QModelIndex,
     QPersistentModelIndex,
     Qt,
+    QTimer,
     QUrl,
     Signal,
     Slot,
@@ -194,29 +195,7 @@ class PreviewDialog(QDialog):
         self.entry = QLineEdit(question.default)
         self.review_actions: list[QComboBox] = []
         if question.input_kind == 'review':
-            self.resize(960, 520)
-            table = QTableWidget(len(question.rows), 3)
-            table.setHorizontalHeaderLabels(['Файл', 'Теги и ограничения', 'Действие'])
-            table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-            table.horizontalHeader().setSectionResizeMode(
-                QHeaderView.ResizeMode.Stretch
-            )
-            for index, row in enumerate(question.rows):
-                for column, value in enumerate((row.path.name, row.description)):
-                    cell = QTableWidgetItem(value)
-                    cell.setToolTip(value)
-                    table.setItem(index, column, cell)
-                action = QComboBox()
-                action.addItem('Пропустить', 'n')
-                for identifier, label in row.actions:
-                    action.addItem(label, identifier)
-                    action.setItemData(
-                        action.count() - 1, label, Qt.ItemDataRole.ToolTipRole
-                    )
-                table.setCellWidget(index, 2, action)
-                self.review_actions.append(action)
-            table.resizeRowsToContents()
-            layout.addWidget(table)
+            self._show_review(layout)
         elif question.input_kind == 'text':
             layout.addWidget(self.entry)
             self.entry.setFocus()
@@ -240,6 +219,124 @@ class PreviewDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _show_review(self, layout: QVBoxLayout) -> None:
+        self.resize(960, 520)
+        lookup = self.question.lookup
+        columns = ['Файл', 'Теги и ограничения', 'Действие']
+        if lookup:
+            columns.append('Поиск')
+        table = QTableWidget(len(self.question.rows), len(columns))
+        table.setHorizontalHeaderLabels(columns)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        search_cells: dict[int, QTableWidgetItem] = {}
+        for index, row in enumerate(self.question.rows):
+            for column, value in enumerate((row.path.name, row.description)):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(value)
+                table.setItem(index, column, cell)
+            action = QComboBox()
+            action.addItem('Пропустить', 'n')
+            for identifier, label in row.actions:
+                action.addItem(label, identifier)
+                action.setItemData(
+                    action.count() - 1, label, Qt.ItemDataRole.ToolTipRole
+                )
+            table.setCellWidget(index, 2, action)
+            self.review_actions.append(action)
+            if lookup and index in lookup.files:
+                check = QTableWidgetItem('Выбрать')
+                check.setCheckState(Qt.CheckState.Unchecked)
+                table.setItem(index, 3, check)
+                search_cells[index] = check
+        table.resizeRowsToContents()
+        layout.addWidget(table)
+        if lookup is None:
+            return
+
+        details = QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setPlaceholderText('Выберите строку, чтобы увидеть найденные записи.')
+        layout.addWidget(details)
+        controls = QHBoxLayout()
+        select_all = QPushButton('Отметить доступные')
+        search = QPushButton('Найти данные для выбранных')
+        stop = QPushButton('Остановить поиск')
+        stop.setEnabled(False)
+        for button in (select_all, search, stop):
+            button.setAutoDefault(False)
+            controls.addWidget(button)
+        layout.addLayout(controls)
+
+        def show_details() -> None:
+            row = table.currentRow()
+            result = lookup.results.get(row)
+            details.setPlainText(result.message if result else '')
+
+        def select_available() -> None:
+            for index, cell in search_cells.items():
+                if index not in lookup.results:
+                    cell.setCheckState(Qt.CheckState.Checked)
+
+        def launch() -> None:
+            selected = tuple(
+                index
+                for index, cell in search_cells.items()
+                if cell.checkState() == Qt.CheckState.Checked
+                and index not in lookup.results
+            )
+            if not selected:
+                return
+            count = lookup.planned_requests(selected)
+            if (
+                count
+                and QMessageBox.question(
+                    self,
+                    'Поиск в iTunes',
+                    f'Строк выбрано: {len(selected)}. Внешних запросов: {count}. '
+                    'Передать названия и исполнителей для поиска?',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                != QMessageBox.StandardButton.Yes
+            ):
+                return
+            if lookup.start(selected):
+                search.setEnabled(False)
+                stop.setEnabled(True)
+                for index in selected:
+                    search_cells[index].setText('В очереди')
+
+        def refresh() -> None:
+            for index in lookup.poll():
+                cell = search_cells[index]
+                if index in lookup.results:
+                    result = lookup.results[index]
+                    cell.setText('Результат')
+                    cell.setToolTip(result.message)
+                    cell.setCheckState(Qt.CheckState.Unchecked)
+                    action = self.review_actions[index]
+                    for number, (artist, title) in enumerate(result.values, 1):
+                        action.addItem(
+                            f'Заполнить пустые теги: {artist} — {title}', f'c{number}'
+                        )
+                else:
+                    cell.setText('Поиск остановлен')
+            if not lookup.pending:
+                search.setEnabled(True)
+                stop.setEnabled(False)
+            if table.currentRow() in lookup.results and not details.toPlainText():
+                show_details()
+
+        timer = QTimer(self)
+        timer.timeout.connect(refresh)
+        timer.start(150)
+        select_all.clicked.connect(select_available)
+        search.clicked.connect(launch)
+        stop.clicked.connect(lookup.stop)
+        table.currentCellChanged.connect(show_details)
+        self.finished.connect(lookup.stop)
 
     def answer(self) -> Answer:
         if self.question.input_kind == 'review':

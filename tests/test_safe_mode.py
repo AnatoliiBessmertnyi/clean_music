@@ -270,6 +270,7 @@ def test_tag_model_matches_successful_cli_run(
             str(root),
             'y',
             'y',
+            *([''] if deep else []),
             'y',
         ]
         args = ['main.py', '--dry-run'] if dry_run else ['main.py']
