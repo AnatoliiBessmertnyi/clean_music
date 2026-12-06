@@ -17,6 +17,7 @@ from id3v23 import (
     updated_trailer,
     verify_text,
     write_text,
+    write_version,
 )
 from publication_recovery import (
     ObservedFile,
@@ -384,6 +385,7 @@ def _publish_tags(
     *,
     target: Path | None = None,
     allow_zone: bool = False,
+    preserve_id3v1: bool = False,
 ) -> FileIdentity:
     store.check()
     with guarded_file(source) as (handle, stream):
@@ -406,8 +408,11 @@ def _publish_tags(
             validate_v23_target(source, target)
             if target != source and os.path.lexists(target):
                 raise OSError('конфликт конечного имени; теги сохранены')
+            version = write_version(stream)
             frames = preserved_frames(stream, artist, title)
-            trailer = updated_trailer(stream, artist, title)
+            trailer = updated_trailer(
+                stream, artist, title, preserve_id3v1=preserve_id3v1
+            )
         elif source.suffix.lower() == '.mp3':
             repeated_v24 = preserved_v24_repeated_frames(stream)
         tags = repo.tag_snapshot(source, artist, title)
@@ -439,6 +444,8 @@ def _publish_tags(
                 copy_zone_identifier(source, work)
             if target is None:
                 repo.save_work_tags(work, work_stream, artist, title)
+            elif preserve_id3v1:
+                write_text(work_stream, artist, title, preserve_id3v1=True)
             else:
                 write_text(work_stream, artist, title)
             work_stream.flush()
@@ -456,9 +463,11 @@ def _publish_tags(
             ):
                 raise OSError('повторяющиеся фреймы ID3v2.4 изменились')
             if target is not None:
+                if write_version(work_stream) != version:
+                    raise OSError('версия ID3v2 рабочей копии изменилась')
                 verify_text(work_stream, artist, title)
                 if preserved_frames(work_stream, artist, title) != frames:
-                    raise OSError('посторонние фреймы ID3v2.3 изменились')
+                    raise OSError('посторонние фреймы ID3v2 изменились')
                 if id3v1_trailer(work_stream) != trailer:
                     raise OSError('проверка сохранности ID3v1 не пройдена')
             result_audio = (
@@ -513,6 +522,7 @@ def publish_tags(
     target: Path | None = None,
     expected: MetadataRead,
     allow_zone: bool = False,
+    preserve_id3v1: bool = False,
 ) -> FileIdentity:
     if source.parent != store.root:
         raise OSError('путь находится за пределами каталога восстановления')
@@ -530,6 +540,7 @@ def publish_tags(
             expected,
             target=target,
             allow_zone=allow_zone and source.suffix.lower() == '.mp3',
+            preserve_id3v1=preserve_id3v1,
         )
     except PublicationError:
         raise

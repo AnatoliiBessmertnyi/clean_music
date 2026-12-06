@@ -195,9 +195,14 @@ def _hash_region(stream: BinaryIO, count: int) -> str:
 def _mp3(stream: BinaryIO, size: int, *, id3v23: bool = False) -> str:
     header = _read(stream, 10)
     start = 0
+    stream.seek(size - 128 if size >= 128 else 0)
+    has_v1 = size >= 128 and stream.read(3) == b'TAG'
+    expected_version = 3 if id3v23 else 4
+    if id3v23 and has_v1 and header.startswith(b'ID3\x04'):
+        expected_version = 4
     if header.startswith(b'ID3'):
         if (
-            header[3] != (3 if id3v23 else 4)
+            header[3] != expected_version
             or header[5]
             or any(n > 127 for n in header[6:])
         ):
@@ -206,8 +211,7 @@ def _mp3(stream: BinaryIO, size: int, *, id3v23: bool = False) -> str:
         for n in header[6:]:
             size_without_header = (size_without_header << 7) | n
         start = 10 + size_without_header
-    stream.seek(size - 128 if size >= 128 else 0)
-    if size >= 128 and stream.read(3) == b'TAG':
+    if has_v1:
         if not id3v23:
             raise OSError('сосуществующий ID3v1 не поддерживается при записи')
         size -= 128

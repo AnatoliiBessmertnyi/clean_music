@@ -5,9 +5,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from audio_verification import audio_signature, find_ffprobe
+from cleanup_interaction import ask_cleanup
 from context import SessionContext
 from file_state import FileRecord, OperationResult, OperationStatus
-from id3v23 import id3v1_trailer, preserved_frames, updated_trailer
+from id3v23 import ID3v1ValueError, id3v1_trailer, preserved_frames, updated_trailer
 from interactor import UserInteractor
 from naming import (
     feat_filename_stems,
@@ -50,7 +51,8 @@ class FileExecutor:
             with physical.open('rb') as stream:
                 header = stream.read(4)
                 return header == b'ID3\x03' or (
-                    not header.startswith(b'ID3') and bool(id3v1_trailer(stream))
+                    (not header.startswith(b'ID3') or header == b'ID3\x04')
+                    and bool(id3v1_trailer(stream))
                 )
         except OSError:
             return False
@@ -73,7 +75,7 @@ class FileExecutor:
         try:
             if not ctx.deep or not modification_allowed(source, ctx, interactor):
                 raise OSError(
-                    ctx.get_block_reason(source) or 'нет допуска записи ID3v2.3'
+                    ctx.get_block_reason(source) or 'нет допуска записи ID3v2 в Deep'
                 )
             metadata = repo.get_tags(source)
             before = metadata.tags
@@ -99,6 +101,42 @@ class FileExecutor:
             command = find_ffprobe()
             new_artist = artist if before.artist != artist else None
             new_title = title if before.title != title else None
+            preserve_id3v1 = False
+            try:
+                with guarded_file(physical) as (_, stream):
+                    if not ctx.dry_run:
+                        repo.require_expected(physical, stream, metadata)
+                    preserved_frames(stream, new_artist, new_title)
+                    id3v1 = id3v1_trailer(stream)
+                    updated_trailer(stream, new_artist, new_title)
+            except ID3v1ValueError as exc:
+                legacy_artist = id3v1[33:63].rstrip(b'\0 ').decode('latin-1')
+                legacy_title = id3v1[3:33].rstrip(b'\0 ').decode('latin-1')
+                changes = ', '.join(
+                    f'{field} {value!r}'
+                    for field, value in (
+                        ('исполнитель', new_artist),
+                        ('название', new_title),
+                    )
+                    if value is not None
+                )
+                preview = (
+                    f'{source.name}: {exc}\n'
+                    f'Изменения в ID3v2 — {changes}\n'
+                    f'ID3v1 сохранится — исполнитель {legacy_artist!r}, название {legacy_title!r}'
+                )
+                choice = ask_cleanup(
+                    interactor,
+                    f'{preview}\nЗаписать только в ID3v2? (y/n) [n]: ',
+                    description=preview,
+                    kind='id3v2_only',
+                    default='n',
+                    options=(('y', 'Записать только в ID3v2'), ('n', 'Пропустить')),
+                    paths=(source,),
+                )
+                if choice != 'y':
+                    raise
+                preserve_id3v1 = True
             ctx.check_cancelled()
             if ctx.dry_run:
                 validate_v23_target(source, target)
@@ -110,8 +148,6 @@ class FileExecutor:
                     raise OSError('конечное имя занято')
                 with guarded_file(physical) as (handle, stream):
                     read_attributes(handle, stream, zone_path=physical)
-                    preserved_frames(stream, new_artist, new_title)
-                    updated_trailer(stream, new_artist, new_title)
                     audio_signature(command, physical, id3v23=True)
                 repo.simulate_update_tags(source, artist, title)
                 ctx.registry.mark_content_modeled(record.id)
@@ -131,6 +167,7 @@ class FileExecutor:
                         new_title,
                         target=target.absolute(),
                         expected=metadata,
+                        preserve_id3v1=preserve_id3v1,
                     )
                 except PublicationError as exc:
                     if exc.confirmed is None:
@@ -147,7 +184,9 @@ class FileExecutor:
                     'tags',
                     source,
                     'успех',
-                    'проверены теги ID3v2.3',
+                    'ID3v2 обновлён, ID3v1 сохранён по выбору пользователя'
+                    if preserve_id3v1
+                    else 'проверены теги ID3v2',
                     artist=artist,
                     title=title,
                 )
@@ -170,7 +209,7 @@ class FileExecutor:
             return OperationResult(
                 OperationStatus.SIMULATED if ctx.dry_run else OperationStatus.SUCCESS,
                 target,
-                'теги и имя ID3v2.3',
+                'теги и имя ID3v2',
             )
         except OSError as exc:
             reason = str(exc)

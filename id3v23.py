@@ -44,24 +44,38 @@ def id3_tag_digest(stream: BinaryIO) -> bytes:
     return digest.digest()
 
 
-def updated_trailer(stream: BinaryIO, artist: str | None, title: str | None) -> bytes:
-    trailer = bytearray(id3v1_trailer(stream))
-    if trailer:
-        for offset, value in ((3, title), (33, artist)):
-            if value is None:
-                continue
-            try:
-                encoded = value.encode('latin-1')
-            except UnicodeEncodeError as exc:
-                raise OSError('поле ID3v1 не представимо в Latin-1') from exc
-            if len(encoded) > 30 or b'\x00' in encoded or encoded != encoded.strip():
-                raise OSError('поле ID3v1 нельзя записать без потерь')
-            trailer[offset : offset + 30] = encoded.ljust(30, b'\0')
+class ID3v1ValueError(OSError):
+    """Новое значение нельзя сохранить в ID3v1 без потерь."""
+
+
+def updated_trailer(
+    stream: BinaryIO,
+    artist: str | None,
+    title: str | None,
+    *,
+    preserve_id3v1: bool = False,
+) -> bytes:
+    original = id3v1_trailer(stream)
+    if preserve_id3v1 or not original:
+        return original
+    trailer = bytearray(original)
+    for offset, value in ((3, title), (33, artist)):
+        if value is None:
+            continue
+        try:
+            encoded = value.encode('latin-1')
+        except UnicodeEncodeError as exc:
+            raise ID3v1ValueError('поле ID3v1 не представимо в Latin-1') from exc
+        if b'\x00' in encoded or encoded != encoded.strip():
+            raise OSError('поле ID3v1 нельзя записать без потерь')
+        if len(encoded) > 30:
+            raise ID3v1ValueError('поле ID3v1 нельзя записать без потерь')
+        trailer[offset : offset + 30] = encoded.ljust(30, b'\0')
     return bytes(trailer)
 
 
 def _frames(
-    stream: BinaryIO, *, version: int = 3
+    stream: BinaryIO, *, version: int = 3, strict_v24: bool = False
 ) -> tuple[int, list[tuple[bytes, bytes]]]:
     stream.seek(0)
     header = _read(stream, 10)
@@ -85,6 +99,7 @@ def _frames(
         if (
             len(prefix) != 10
             or not re.fullmatch(b'[A-Z0-9]{4}', prefix[:4])
+            or (strict_v24 and any(prefix[8:]))
             or (
                 version == 3
                 and prefix[8:] != bytes(2)
@@ -126,51 +141,80 @@ def _require_unique(
             )
 
 
+def _syncsafe(size: int) -> bytes:
+    return bytes((size >> shift) & 127 for shift in (21, 14, 7, 0))
+
+
+def write_version(stream: BinaryIO) -> int:
+    stream.seek(0)
+    if stream.read(4) == b'ID3\x04' and id3v1_trailer(stream):
+        return 4
+    return 3
+
+
 def preserved_frames(
     stream: BinaryIO, artist: str | None, title: str | None
 ) -> tuple[bytes, ...]:
     """Сверяем исходные байты, порядок и кратность всех сохраняемых фреймов."""
-    _, frames = _frames(stream)
+    version = write_version(stream)
+    _, frames = _frames(stream, version=version, strict_v24=version == 4)
     changed = {
         key for key, value in ((b'TPE1', artist), (b'TIT2', title)) if value is not None
     }
-    _require_unique(frames, changed, 3)
+    _require_unique(frames, changed, version)
     return tuple(
         hashlib.sha256(raw).digest() for name, raw in frames if name not in changed
     )
 
 
-def _text_frames(artist: str | None, title: str | None) -> list[tuple[bytes, bytes]]:
+def _text_frames(
+    artist: str | None, title: str | None, version: int
+) -> list[tuple[bytes, bytes]]:
     frames = []
     for key, value in ((b'TPE1', artist), (b'TIT2', title)):
         if value is None:
             continue
         if '\x00' in value:
-            raise OSError('неоднозначное текстовое значение ID3v2.3')
-        body = b'\x01\xff\xfe' + value.encode('utf-16-le')
-        frames.append((key, key + len(body).to_bytes(4, 'big') + bytes(2) + body))
+            raise OSError(f'неоднозначное текстовое значение ID3v2.{version}')
+        if version == 4:
+            body = b'\x03' + value.encode('utf-8')
+            length = _syncsafe(len(body))
+        else:
+            body = b'\x01\xff\xfe' + value.encode('utf-16-le')
+            length = len(body).to_bytes(4, 'big')
+        frames.append((key, key + length + bytes(2) + body))
     return frames
 
 
 def verify_text(stream: BinaryIO, artist: str | None, title: str | None) -> None:
-    size, frames = _frames(stream)
-    for key, expected in _text_frames(artist, title):
+    version = write_version(stream)
+    size, frames = _frames(stream, version=version, strict_v24=version == 4)
+    for key, expected in _text_frames(artist, title, version):
         if size < 0 or [raw for name, raw in frames if name == key] != [expected]:
-            raise OSError(f'проверка целевого фрейма ID3v2.3 не пройдена: {key!r}')
+            raise OSError(
+                f'проверка целевого фрейма ID3v2.{version} не пройдена: {key!r}'
+            )
 
 
-def write_text(stream: BinaryIO, artist: str | None, title: str | None) -> None:
-    trailer = updated_trailer(stream, artist, title)
-    old_size, frames = _frames(stream)
-    replacements = _text_frames(artist, title)
-    _require_unique(frames, (key for key, _ in replacements), 3)
+def write_text(
+    stream: BinaryIO,
+    artist: str | None,
+    title: str | None,
+    *,
+    preserve_id3v1: bool = False,
+) -> None:
+    version = write_version(stream)
+    trailer = updated_trailer(stream, artist, title, preserve_id3v1=preserve_id3v1)
+    old_size, frames = _frames(stream, version=version, strict_v24=version == 4)
+    replacements = _text_frames(artist, title, version)
+    _require_unique(frames, (key for key, _ in replacements), version)
     for key, replacement in replacements:
         frames = [(name, raw) for name, raw in frames if name != key]
         frames.append((key, replacement))
     length = sum(len(raw) for _, raw in frames)
     size = max(length, old_size)
     if size >= 1 << 28:
-        raise OSError('слишком большой ID3v2.3')
+        raise OSError(f'слишком большой ID3v2.{version}')
     growth = size - old_size
     if growth:
         end = stream.seek(0, 2)
@@ -182,9 +226,7 @@ def write_text(stream: BinaryIO, artist: str | None, title: str | None) -> None:
             stream.write(chunk)
             end = start
     stream.seek(0)
-    stream.write(
-        b'ID3\x03\x00\x00' + bytes((size >> shift) & 127 for shift in (21, 14, 7, 0))
-    )
+    stream.write(b'ID3' + bytes((version, 0, 0)) + _syncsafe(size))
     for _, raw in frames:
         stream.write(raw)
     stream.write(bytes(size - length))
