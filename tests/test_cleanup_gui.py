@@ -14,9 +14,79 @@ if os.name != 'nt':
 from PySide6.QtCore import QTimer  # type: ignore[import-not-found]  # noqa: E402
 
 import cleanup_gui as gui  # noqa: E402
-from cleanup_interaction import StageEvent  # noqa: E402
+from catalog_lookup import LookupBatch, LookupFile, SearchCandidate, SearchTerm  # noqa: E402
+from cleanup_interaction import Question, ReviewRow, StageEvent  # noqa: E402
 from report_events import Operation  # noqa: E402
 from tests.test_tag_repository import write_mp3  # noqa: E402
+
+
+def test_review_dialog_defaults_to_skip_and_can_undo_selection() -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    rows = (
+        ReviewRow(Path('First.mp3'), 'Old title', (('t', 'New filename'),)),
+        ReviewRow(Path('Second.mp3'), 'Protected', ()),
+    )
+    question = Question('mismatch_review', 'Review', '', (), (), 'review', rows)
+    dialog = gui.PreviewDialog(question, window, dry_run=True)
+    first, second = dialog.review_actions
+    assert dialog.answer().value == ('n', 'n')
+    assert second.count() == 1
+    first.setCurrentIndex(1)
+    assert dialog.answer().value == ('t', 'n')
+    first.setCurrentIndex(0)
+    assert dialog.answer().value == ('n', 'n')
+    dialog.deleteLater()
+    window.deleteLater()
+    app.processEvents()
+
+
+def test_review_can_search_selected_rows_and_keep_skip_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    paths = (tmp_path / 'One.mp3', tmp_path / 'Two.mp3')
+    search_term = SearchTerm('Fixture track', 'Artist')
+    calls = []
+
+    def fetch(term: SearchTerm, _stop: Event) -> tuple[SearchCandidate, ...]:
+        calls.append(term)
+        return (SearchCandidate('Artist', 'Fixture track', 'Album', 180000, ''),)
+
+    lookup = LookupBatch(
+        {
+            index: LookupFile(search_term, path, 'Artist', '', True)
+            for index, path in enumerate(paths)
+        },
+        fetch=fetch,
+    )
+    rows = tuple(ReviewRow(path, 'Missing title', ()) for path in paths)
+    question = Question('mismatch_review', 'Review', '', (), (), 'review', rows, lookup)
+    dialog = gui.PreviewDialog(question, window, dry_run=True)
+    dialog.show()
+    monkeypatch.setattr(
+        gui.QMessageBox, 'question', lambda *_: gui.QMessageBox.StandardButton.Yes
+    )
+    controls = {
+        button.text(): button for button in dialog.findChildren(gui.QPushButton)
+    }
+    assert not calls
+    controls['Отметить доступные'].click()
+    controls['Найти данные для выбранных'].click()
+    deadline = monotonic() + 2
+    while dialog.review_actions[1].count() < 2 and monotonic() < deadline:
+        app.processEvents()
+        sleep(0.005)
+    assert calls == [search_term]
+    assert dialog.answer().value == ('n', 'n')
+    dialog.review_actions[0].setCurrentIndex(1)
+    assert dialog.answer().value == ('c1', 'n')
+    dialog.reject()
+    dialog.deleteLater()
+    window.deleteLater()
+    app.processEvents()
 
 
 @pytest.mark.parametrize('outcome', ['conflict', 'cancelled', 'failed'])

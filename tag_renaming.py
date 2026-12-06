@@ -8,6 +8,7 @@ from config import (
     INVALID_FILENAME_CHARS,
 )
 from context import SessionContext
+from deep_review import review_deep
 from file_operations import FileExecutor
 from file_state import OperationResult, OperationStatus
 from filename_choices import (
@@ -64,6 +65,7 @@ class TagRenamingStage:
 
     def __init__(self) -> None:
         self._pending_v23: dict[Path, tuple[MetadataRead, AudioTags]] = {}
+        self._protected_mismatches: dict[Path, str] = {}
 
     def _tags(self, path: Path, repo: TagRepository) -> AudioTags | None:
         pending = self._pending_v23.get(path)
@@ -159,6 +161,7 @@ class TagRenamingStage:
         interactor: UserInteractor,
     ) -> list[Path]:
         self._pending_v23.clear()
+        self._protected_mismatches.clear()
         files = ctx.present_paths(ctx.file_ids(files))
         interactor.display(
             '\n  [Подэтап 3.1] Нормализация участников (feat./ft./featuring)'
@@ -466,16 +469,23 @@ class TagRenamingStage:
                         confirmed.append((position, f, new_name))
                         digit_removals.add(f)
                     continue
-                if _file_executor.truncation_reason(
+                refusal = _file_executor.truncation_reason(
                     f, f.with_name(new_name), ctx, interactor
-                ):
+                )
+                if refusal:
                     self._pending_v23.pop(f, None)
+                    if ctx.deep:
+                        self._protected_mismatches[f] = refusal
+                        mismatch_candidates.append((f, file_title, new_name))
                     continue
                 if ambiguous:
                     punctuation.append((position, f, new_name))
                     continue
 
-                if user_already_chose or self._titles_match(file_title, title):
+                if user_already_chose or (
+                    self._titles_match(file_title, title)
+                    and not self._deep_artist_mismatch(f, new_name, tags, ctx)
+                ):
                     safe_candidates.append((position, f, new_name))
                 else:
                     mismatch_candidates.append((f, file_title, new_name))
@@ -607,9 +617,6 @@ class TagRenamingStage:
         mismatch_candidates: list[tuple[Path, str, str]] = getattr(
             self, '_pending_mismatches', []
         )
-        if not mismatch_candidates:
-            return files
-
         # Фильтруем несуществующие и уже корректные
         active_mismatch: list[tuple[Path, str, str]] = []
         for f, file_title, _old_new_name in mismatch_candidates:
@@ -632,13 +639,17 @@ class TagRenamingStage:
                 continue
 
             file_title = extract_title_from_filename(f.stem)
-            if self._titles_match(file_title, title):
+            if (
+                f not in self._protected_mismatches
+                and self._titles_match(file_title, title)
+                and not self._deep_artist_mismatch(f, current_new_name, tags, ctx)
+            ):
                 ctx.log_debug(f'Файл {f.name} теперь совпадает с тегами, пропускаю')
                 continue
 
             active_mismatch.append((f, file_title, current_new_name))
 
-        if not active_mismatch:
+        if not active_mismatch and not ctx.deep:
             return files
 
         renamed_paths: dict[Path, Path] = {}
@@ -673,7 +684,11 @@ class TagRenamingStage:
                 continue
             expected_by_path[f] = metadata
             tag_artist, tag_title = tags.artist, tags.title
-            category = categorize_mismatch(f, file_title, tag_title, tag_artist)
+            category = (
+                'E'
+                if f in self._protected_mismatches
+                else categorize_mismatch(f, file_title, tag_title, tag_artist)
+            )
             categorized[category].append(
                 (f, file_title, new_name, tag_artist, tag_title)
             )
@@ -709,6 +724,8 @@ class TagRenamingStage:
 
         for cat_key in ['A', 'B', 'C', 'D', 'E']:
             if not categorized[cat_key]:
+                continue
+            if cat_key == 'E' and ctx.deep:
                 continue
 
             interactor.display(f'\n{"=" * 60}')
@@ -872,6 +889,22 @@ class TagRenamingStage:
                     else:
                         interactor.display(f'      Пропущен: {f.name}')
 
+        current_files = [renamed_paths.get(path, path) for path in files]
+        if ctx.deep:
+            review_deep(
+                categorized['E'],
+                current_files,
+                expected_by_path,
+                ctx,
+                repo,
+                interactor,
+                self._protected_mismatches,
+                rename_by_tags,
+                lambda path, values, expected: self._use_filename_tags(
+                    path, *values, ctx, repo, interactor, expected
+                ),
+            )
+
         return [renamed_paths.get(path, path) for path in files]
 
     # === Обработка дубликатов при переименовании ===
@@ -928,3 +961,22 @@ class TagRenamingStage:
         if f == t:
             return True
         return f in t or t in f
+
+    @staticmethod
+    def _deep_artist_mismatch(
+        path: Path, new_name: str, tags: AudioTags, ctx: SessionContext
+    ) -> bool:
+        if (
+            not ctx.deep
+            or categorize_mismatch(path, '', tags.title, tags.artist) != 'E'
+        ):
+            return False
+        before = parse_artist_title(path.stem)
+        after = parse_artist_title(Path(new_name).stem)
+        if before is None or after is None:
+            return False
+        old, new = (
+            ''.join(char for char in artist.casefold() if char.isalnum())
+            for artist in (before[0], after[0])
+        )
+        return old != new

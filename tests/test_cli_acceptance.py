@@ -65,14 +65,16 @@ def test_cli_collection_matrix(
             del expected_paths[copy]
 
     answers = ['deep', 'run'] if deep else ['safe']
+    catalog_review = [''] if deep else []
     prompts, report = run_cli(
         tmp_path,
         monkeypatch,
-        [*answers, str(root), 'y', '', 'n'],
+        [*answers, str(root), 'y', '', *catalog_review, 'n'],
         dry_run=dry_run,
     )
     output = capsys.readouterr().out
-    assert prompts.call_count == len(answers) + 4
+    assert prompts.call_count == len(answers) + 4 + len(catalog_review)
+    assert ('iTunes: поиск доступен' in output) == deep
     assert 'Отчёт запуска:' in output
     assert 'Байты различаются' in output
     assert f'Удалено дубликатов: {expected_delete}' in output
