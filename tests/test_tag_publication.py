@@ -77,6 +77,7 @@ def synthetic_audio(
         'zone_extra',
         'v1',
         'v1_only',
+        'v1_tenc',
         'v1_write_error',
         'audio_changed',
         'metadata_changed',
@@ -94,6 +95,15 @@ def test_deep_v23_transaction(
     tags = ID3(source)
     tags.add(TALB(encoding=1, text='Keep'))
     tags.save(source, v2_version=3)
+    if scenario == 'v1_tenc':
+        before_tenc = source.read_bytes()
+        tenc = b'TENC\x00\x00\x00\x08\x40\x00\x00Encoder'
+        tag_size = 0
+        for byte in before_tenc[6:10]:
+            tag_size = (tag_size << 7) | byte
+        tag_size += len(tenc)
+        size = bytes((tag_size >> shift) & 127 for shift in (21, 14, 7, 0))
+        source.write_bytes(before_tenc[:6] + size + tenc + before_tenc[10:])
     if scenario == 'occupied':
         target.write_bytes(b'foreign')
     if scenario == 'v1_only':
@@ -165,7 +175,7 @@ def test_deep_v23_transaction(
                 source, target, artist, title, ctx, TagRepository(), Interactor()
             )
         assert not store.records(), result.reason
-    if scenario in ('case', 'rename', 'v1', 'v1_only', 'zone'):
+    if scenario in ('case', 'rename', 'v1', 'v1_only', 'v1_tenc', 'zone'):
         assert result.is_confirmed_change, result.reason
         assert [p.name for p in tmp_path.glob('*.mp3')] == [target.name]
         assert ID3(target).version == (2, 3, 0)
@@ -186,6 +196,24 @@ def test_deep_v23_transaction(
             assert result.status is OperationStatus.NOOP
             assert target.read_bytes() == before_repeat
             assert ctx.get_stat('tags_written') == 1
+        if scenario == 'v1_tenc':
+            assert original[10:28] == target.read_bytes()[10:28]
+            with store.session():
+                result = FileExecutor().write_v23(
+                    target,
+                    target,
+                    'Artist',
+                    'Again',
+                    ctx,
+                    TagRepository(),
+                    Interactor(),
+                )
+                assert result.is_confirmed_change, result.reason
+                assert not store.records()
+            second = target.read_bytes()
+            assert second[10:28] == original[10:28]
+            assert second[-128:] == b'TAG' + b'Again'.ljust(30, b'\0') + original[-95:]
+            assert ID3(target, load_v1=False)['TIT2'].text == ['Again']
     else:
         assert result.status is OperationStatus.ERROR
         assert source.read_bytes() == original
@@ -233,11 +261,17 @@ def test_v23_preserves_opaque_frames_and_mpeg_bytes() -> None:
     assert stream.getvalue().endswith(audio)
 
 
-def test_v23_reports_id_of_flagged_frame_without_editing() -> None:
-    frame = b'XABC\0\0\0\x01\0\x20\x01'
+@pytest.mark.parametrize(
+    ('name', 'flags'),
+    [(b'XABC', b'\x40\x00'), (b'TENC', b'\x20\x00'), (b'TENC', b'\x40\x20')],
+)
+def test_v23_reports_id_of_flagged_frame_without_editing(
+    name: bytes, flags: bytes
+) -> None:
+    frame = name + b'\0\0\0\x01' + flags + b'\x01'
     original = b'ID3\x03\x00\x00\0\0\0' + bytes([len(frame)]) + frame
     stream = io.BytesIO(original)
-    with pytest.raises(OSError, match='ID3v2.3.*XABC'):
+    with pytest.raises(OSError, match=rf'ID3v2\.3.*{name.decode()}'):
         write_text(stream, 'Artist', None)
     assert stream.getvalue() == original
 

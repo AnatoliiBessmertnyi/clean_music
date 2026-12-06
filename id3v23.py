@@ -85,7 +85,11 @@ def _frames(
         if (
             len(prefix) != 10
             or not re.fullmatch(b'[A-Z0-9]{4}', prefix[:4])
-            or (version == 3 and prefix[8:] != bytes(2))
+            or (
+                version == 3
+                and prefix[8:] != bytes(2)
+                and prefix[:4] + prefix[8:] != b'TENC\x40\x00'
+            )
         ):
             raise OSError(f'неподдерживаемый фрейм ID3v2.{version}: {prefix[:4]!r}')
         length = int.from_bytes(prefix[4:8], 'big')
