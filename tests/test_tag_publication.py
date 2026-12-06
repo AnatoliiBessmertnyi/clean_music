@@ -9,6 +9,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from typing import BinaryIO, Never
 from unittest.mock import patch
 
@@ -17,7 +18,8 @@ from mutagen.flac import FLAC
 from mutagen.id3 import ID3, TALB, TIT2, TPE1
 
 import tag_publication
-from audio_verification import container_signature, find_ffprobe
+from audio_verification import audio_signature, container_signature, find_ffprobe
+from cleanup_interaction import Answer, CleanupInteractor, Question
 from context import SessionContext
 from file_operations import FileExecutor
 from file_state import OperationStatus, inspect_file
@@ -403,6 +405,80 @@ def test_v23_updates_v1_without_changing_mpeg(tmp_path: Path, has_v23: bool) -> 
 
 
 @windows
+@pytest.mark.parametrize(
+    ('version', 'title', 'answer'),
+    [
+        (4, 'Café', ''),
+        (4, 'Ж' * 3, ''),
+        (4, 'Ж' * 3, 'y'),
+        (3, 'a' * 31, ''),
+        (3, 'a' * 31, 'y'),
+    ],
+)
+def test_deep_id3v1_publication(
+    tmp_path: Path, version: int, title: str, answer: str
+) -> None:
+    source = tmp_path / 'Track.mp3'
+    target = tmp_path / 'Chosen.mp3'
+    synthetic_audio(source)
+    tags = ID3(source)
+    tags.add(TALB(encoding=1, text='Keep' * 40))
+    tags.save(source, v2_version=version)
+    trailer = b'TAG' + b'Legacy title'.ljust(30, b'\0') + bytes(94) + b'\xff'
+    with source.open('ab') as append_stream:
+        append_stream.write(trailer)
+    original = source.read_bytes()
+    signature = audio_signature(find_ffprobe(), source, id3v23=True)
+    with source.open('rb') as stream:
+        frames = preserved_frames(stream, None, title)
+    store = RecoveryStore(tmp_path)
+    ctx = SessionContext(False, False, target_dir=tmp_path, recovery=store, deep=True)
+    ctx.registry.register(source, identity=inspect_file(source))
+    cli = Interactor(answer)
+    questions: list[Question] = []
+
+    def ask(question: Question, _cancellation: Event) -> Answer:
+        questions.append(question)
+        return Answer(answer)
+
+    ui = CleanupInteractor(cli, Event(), ask) if version == 4 else cli
+    executor = FileExecutor()
+    assert executor.is_deep_v23(source, ctx)
+    with store.session():
+        result = executor.write_v23(
+            source, target, 'Artist', title, ctx, TagRepository(), ui
+        )
+        assert not store.records()
+    needs_choice = title.startswith('Ж') or len(title) > 30
+    assert bool(questions or cli.prompts) == needs_choice
+    if needs_choice:
+        if version == 4:
+            [question] = questions
+            assert question.kind == 'id3v2_only' and question.default == 'n'
+            assert 'Legacy title' in question.message and title in question.message
+        else:
+            assert 'Legacy title' in cli.prompts[0] and title in cli.prompts[0]
+    if needs_choice and not answer:
+        assert result.status is OperationStatus.ERROR
+        assert source.read_bytes() == original and not target.exists()
+        return
+    assert result.is_confirmed_change, result.reason
+    assert not source.exists()
+    actual_tags = ID3(target, load_v1=False)
+    assert actual_tags.version == (2, version, 0)
+    assert actual_tags['TIT2'].text == [title]
+    with target.open('rb') as stream:
+        assert preserved_frames(stream, None, title) == frames
+    assert audio_signature(find_ffprobe(), target, id3v23=True) == signature
+    expected = (
+        trailer
+        if needs_choice
+        else b'TAG' + title.encode('latin-1').ljust(30, b'\0') + trailer[33:]
+    )
+    assert target.read_bytes()[-128:] == expected
+
+
+@windows
 def test_rename_keeps_zone_identifier(tmp_path: Path) -> None:
     source = write_mp3(tmp_path / 'Old.mp3')
     target = tmp_path / 'New.mp3'
@@ -628,8 +704,9 @@ def test_recovery_at_work_id_registration(tmp_path: Path, registered: bool) -> N
 
 def stop_worker(root: Path, point: str) -> None:
     source = root / 'Track.mp3'
-    v23 = point.startswith('v23-')
-    point = point.removeprefix('v23-')
+    preserve_id3v1 = point.startswith('v2-only-')
+    v23 = preserve_id3v1 or point.startswith('v23-')
+    point = point.removeprefix('v23-').removeprefix('v2-only-')
     final = root / 'Artist - New.mp3' if v23 else source
     store = RecoveryStore(root)
     move = tag_publication.move_open_file
@@ -673,8 +750,9 @@ def stop_worker(root: Path, point: str) -> None:
             TagRepository(),
             find_ffprobe(),
             None,
-            'New',
+            'a' * 31 if preserve_id3v1 else 'New',
             target=final if v23 else None,
+            preserve_id3v1=preserve_id3v1,
             expected=TagRepository().get_tags(source),
         )
 
@@ -712,6 +790,32 @@ def test_v23_restart_recovers_tags_and_name(
             path = source
         if with_zone:
             assert Path(f'{path}:Zone.Identifier').read_bytes() == zone
+
+
+@windows
+@pytest.mark.parametrize('point', ['ready', 'published'])
+def test_deep_id3v2_only_recovery(tmp_path: Path, point: str) -> None:
+    source = tmp_path / 'Track.mp3'
+    final = tmp_path / 'Artist - New.mp3'
+    synthetic_audio(source)
+    trailer = b'TAG' + b'Old'.ljust(30, b'\0') + bytes(95)
+    with source.open('ab') as stream:
+        stream.write(trailer)
+    original = source.read_bytes()
+    signature = audio_signature(find_ffprobe(), source, id3v23=True)
+    run_stopped_worker(tmp_path, f'v2-only-{point}')
+    for _ in range(2):
+        store = RecoveryStore(tmp_path)
+        with store.session():
+            recover_renames(store, SessionContext(False, False), Interactor())
+            assert not store.records()
+        if point == 'ready':
+            assert not final.exists() and source.read_bytes() == original
+        else:
+            assert not source.exists()
+            assert ID3(final, load_v1=False)['TIT2'].text == ['a' * 31]
+            assert final.read_bytes()[-128:] == trailer
+            assert audio_signature(find_ffprobe(), final, id3v23=True) == signature
 
 
 @windows
