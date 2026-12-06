@@ -14,9 +14,30 @@ if os.name != 'nt':
 from PySide6.QtCore import QTimer  # type: ignore[import-not-found]  # noqa: E402
 
 import cleanup_gui as gui  # noqa: E402
-from cleanup_interaction import StageEvent  # noqa: E402
+from cleanup_interaction import Question, ReviewRow, StageEvent  # noqa: E402
 from report_events import Operation  # noqa: E402
 from tests.test_tag_repository import write_mp3  # noqa: E402
+
+
+def test_review_dialog_defaults_to_skip_and_can_undo_selection() -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    rows = (
+        ReviewRow(Path('First.mp3'), 'Old title', (('t', 'New filename'),)),
+        ReviewRow(Path('Second.mp3'), 'Protected', ()),
+    )
+    question = Question('mismatch_review', 'Review', '', (), (), 'review', rows)
+    dialog = gui.PreviewDialog(question, window, dry_run=True)
+    first, second = dialog.review_actions
+    assert dialog.answer().value == ('n', 'n')
+    assert second.count() == 1
+    first.setCurrentIndex(1)
+    assert dialog.answer().value == ('t', 'n')
+    first.setCurrentIndex(0)
+    assert dialog.answer().value == ('n', 'n')
+    dialog.deleteLater()
+    window.deleteLater()
+    app.processEvents()
 
 
 @pytest.mark.parametrize('outcome', ['conflict', 'cancelled', 'failed'])

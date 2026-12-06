@@ -4,11 +4,13 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
 
 import stages
+from cleanup_interaction import Answer, CleanupInteractor, Question
 from context import SessionContext
 from file_operations import FileExecutor
 from file_state import FileRecord, OperationStatus
@@ -299,6 +301,54 @@ def test_mismatch_write_retains_artist_sanitized_in_filename(
     stage = stages.TagRenamingStage()
     assert stage.execute([source], ctx, repo, ui) == [source]
     assert repo.get_tags(source).complete_tags == AudioTags('AC/DC', 'Correct title')
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize('confirm', [False, True])
+def test_deep_reviews_disagreements_before_applying(
+    tmp_path: Path, confirm: bool
+) -> None:
+    ctx = SessionContext(dry_run=True, debug=False, deep=True)
+    repo, ui = MemoryRepository(), Interactor()
+    files = [
+        tmp_path / 'Actual - Song.mp3',
+        tmp_path / 'Example - Full title.mp3',
+        tmp_path / 'Credits - Other song.mp3',
+    ]
+    for path, tag in zip(
+        files,
+        [('Different', 'Song'), ('Example', 'Full'), ('Credits', 'New title')],
+        strict=True,
+    ):
+        path.write_bytes(b'synthetic')
+        repo.simulate_update_tags(path, *tag)
+        admit(ctx, path)
+
+    questions = []
+
+    def ask(question: Question, _stop: Event) -> Answer:
+        questions.append(question.kind)
+        assert ctx.present_paths(ctx.file_ids(files)) == files
+        if question.kind == 'mismatch_review':
+            assert [row.path for row in question.rows] == files
+            assert not question.rows[1].actions
+            assert 'потеря окончания' in question.rows[1].description
+            return Answer(('t', 't', 't'))
+        assert question.default == 'n'
+        assert files[1].name not in question.message
+        assert 'Actual - Song.mp3' in question.message
+        assert 'Different - Song.mp3' in question.message
+        if confirm:
+            files[2].write_bytes(b'external change')
+        return Answer('y' if confirm else '')
+
+    result = stages.TagRenamingStage().execute(
+        files, ctx, repo, CleanupInteractor(ui, Event(), ask)
+    )
+    assert questions == ['mismatch_review', 'mismatch_review_confirm']
+    expected = [tmp_path / 'Different - Song.mp3', *files[1:]] if confirm else files
+    assert result == expected
+    assert all(path.exists() for path in files)
 
 
 @pytest.mark.usefixtures('model_platform_guard')

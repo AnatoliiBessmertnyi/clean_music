@@ -15,6 +15,13 @@ class CleanupCancelledError(Exception):
 
 
 @dataclass(frozen=True)
+class ReviewRow:
+    path: Path
+    description: str
+    actions: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
 class Question:
     """Options carry (ID, label) pairs; batch answers list excluded IDs."""
 
@@ -23,7 +30,8 @@ class Question:
     default: str
     options: tuple[tuple[str, str], ...]
     paths: tuple[Path, ...]
-    input_kind: Literal['choice', 'exclude', 'text']
+    input_kind: Literal['choice', 'exclude', 'text', 'review']
+    rows: tuple[ReviewRow, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,3 +124,62 @@ def ask_cleanup(
             interactor.check_cancelled()
     answer_text = answer_text.strip()
     return answer_text if input_kind == 'text' else answer_text.lower()
+
+
+def review_cleanup(
+    interactor: UserInteractor, rows: tuple[ReviewRow, ...]
+) -> dict[int, str]:
+    selected: dict[int, str] = {}
+    if isinstance(interactor, CleanupInteractor) and interactor.ask is not None:
+        interactor.check_cancelled()
+        answer = interactor.ask(
+            Question('mismatch_review', 'Спорные случаи', '', (), (), 'review', rows),
+            interactor.cancellation,
+        )
+        if answer is None:
+            interactor.cancellation.set()
+            raise CleanupCancelledError
+        interactor.check_cancelled()
+        if isinstance(answer.value, tuple) and len(answer.value) == len(rows):
+            return {
+                index: action
+                for index, (row, action) in enumerate(
+                    zip(rows, answer.value, strict=True)
+                )
+                if action in dict(row.actions)
+            }
+        return selected
+
+    for index, row in enumerate(rows, 1):
+        interactor.display(f'{index}. {row.path.name} | {row.description}')
+        for action, label in row.actions:
+            interactor.display(f'   {action}: {label}')
+    while True:
+        command = ask_cleanup(
+            interactor,
+            'Номер и действие (например 2 t), n — снять выбор строки, '
+            'Enter — к подтверждению, q — пропустить все: ',
+            kind='mismatch_review',
+        )
+        if not command:
+            return selected
+        if command == 'q':
+            return {}
+        number, _, action = command.partition(' ')
+        if (
+            number.isascii()
+            and number.isdecimal()
+            and len(number) <= len(str(len(rows)))
+        ):
+            index = int(number) - 1
+            if 0 <= index < len(rows):
+                action = action.strip()
+                if action == 'n':
+                    selected.pop(index, None)
+                    interactor.display(f'{number}. Пропуск')
+                    continue
+                if action in dict(rows[index].actions):
+                    selected[index] = action
+                    interactor.display(f'{number}. {dict(rows[index].actions)[action]}')
+                    continue
+        interactor.display_error('Выберите номер строки и доступное действие.')

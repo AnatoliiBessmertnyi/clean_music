@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QAbstractItemView,
     QApplication,
     QButtonGroup,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -41,6 +42,8 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QPushButton,
     QSplitter,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -173,10 +176,15 @@ class PreviewDialog(QDialog):
         )
         self.resize(640, 380)
         layout = QVBoxLayout(self)
-        message = QLabel(question.message.strip())
-        message.setTextFormat(Qt.TextFormat.PlainText)
-        message.setWordWrap(True)
-        layout.addWidget(message)
+        if question.kind == 'mismatch_review_confirm':
+            summary = QPlainTextEdit(question.message.strip())
+            summary.setReadOnly(True)
+            layout.addWidget(summary)
+        else:
+            message = QLabel(question.message.strip())
+            message.setTextFormat(Qt.TextFormat.PlainText)
+            message.setWordWrap(True)
+            layout.addWidget(message)
         if question.paths:
             paths = QPlainTextEdit('\n'.join(path.name for path in question.paths))
             paths.setReadOnly(True)
@@ -184,7 +192,32 @@ class PreviewDialog(QDialog):
             layout.addWidget(paths)
         self.options = QListWidget()
         self.entry = QLineEdit(question.default)
-        if question.input_kind == 'text':
+        self.review_actions: list[QComboBox] = []
+        if question.input_kind == 'review':
+            self.resize(960, 520)
+            table = QTableWidget(len(question.rows), 3)
+            table.setHorizontalHeaderLabels(['Файл', 'Теги и ограничения', 'Действие'])
+            table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            table.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.Stretch
+            )
+            for index, row in enumerate(question.rows):
+                for column, value in enumerate((row.path.name, row.description)):
+                    cell = QTableWidgetItem(value)
+                    cell.setToolTip(value)
+                    table.setItem(index, column, cell)
+                action = QComboBox()
+                action.addItem('Пропустить', 'n')
+                for identifier, label in row.actions:
+                    action.addItem(label, identifier)
+                    action.setItemData(
+                        action.count() - 1, label, Qt.ItemDataRole.ToolTipRole
+                    )
+                table.setCellWidget(index, 2, action)
+                self.review_actions.append(action)
+            table.resizeRowsToContents()
+            layout.addWidget(table)
+        elif question.input_kind == 'text':
             layout.addWidget(self.entry)
             self.entry.setFocus()
         else:
@@ -209,6 +242,10 @@ class PreviewDialog(QDialog):
         layout.addWidget(buttons)
 
     def answer(self) -> Answer:
+        if self.question.input_kind == 'review':
+            return Answer(
+                tuple(str(action.currentData()) for action in self.review_actions)
+            )
         if self.question.input_kind == 'text':
             return Answer(self.entry.text())
         if self.question.input_kind == 'exclude':
