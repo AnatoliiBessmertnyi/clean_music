@@ -536,7 +536,7 @@ class PreviewWindow(QMainWindow):
         self.save_report.setEnabled(False)
         self.save_report.clicked.connect(self.copy_report)
         footer.addWidget(self.save_report)
-        self.apply = QPushButton('Применить…')
+        self.apply = QPushButton('Очистить…')
         self.apply.setEnabled(False)
         self.apply.clicked.connect(self.start_apply)
         footer.addWidget(self.apply)
@@ -554,6 +554,7 @@ class PreviewWindow(QMainWindow):
     @Slot(bool)
     def set_cleanup_available(self, export_running: bool) -> None:
         self.tabs.setTabEnabled(0, not export_running)
+        self.update_apply()
 
     @Slot()
     def choose_directory(self) -> None:
@@ -575,8 +576,12 @@ class PreviewWindow(QMainWindow):
 
     @Slot()
     def update_apply(self) -> None:
+        directory, mode = self.selection()
         self.apply.setEnabled(
-            not self.running and self.preview_selection == self.selection()
+            bool(directory)
+            and not self.running
+            and not self.export_page.running
+            and (mode == 'deep' or self.preview_selection == (directory, mode))
         )
 
     @Slot()

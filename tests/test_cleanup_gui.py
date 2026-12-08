@@ -166,9 +166,12 @@ def test_deep_gui_opens_review_only_for_unresolved_files(
     app.processEvents()
 
 
-@pytest.mark.parametrize('outcome', ['conflict', 'cancelled', 'failed'])
+@pytest.mark.parametrize(
+    ('outcome', 'preview_first'),
+    [('conflict', False), ('conflict', True), ('cancelled', True), ('failed', True)],
+)
 def test_real_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, preview_first: bool
 ) -> None:
     app = gui.QApplication.instance() or gui.QApplication([])
     window = gui.PreviewWindow()
@@ -208,11 +211,15 @@ def test_real_run(
             sleep(0.005)
         assert not window.running
 
-    window.start_preview()
-    wait_for_finish()
-    assert window.heading.text() == 'Предпросмотр завершён'
-    assert questions and set(questions) == {'Решение для предпросмотра'}
-    assert all(path.read_bytes() == data for path, data in original_bytes.items())
+    if preview_first:
+        window.start_preview()
+        wait_for_finish()
+        assert window.heading.text() == 'Предпросмотр завершён'
+        assert questions and set(questions) == {'Решение для предпросмотра'}
+        assert all(path.read_bytes() == data for path, data in original_bytes.items())
+    else:
+        assert window.preview_selection is None and window.report_path is None
+    assert window.apply.isEnabled()
     window.apply.click()
     assert not window.running
     assert len(confirmations) == 1
