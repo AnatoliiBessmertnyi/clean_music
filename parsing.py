@@ -8,7 +8,12 @@ from config import (
     NAME_PATTERN,
     TRACK_NUMBER_PATTERN,
 )
-from naming import normalize_title_spacing
+from naming import (
+    normalize_feat_pair,
+    normalize_title_spacing,
+    remove_feat_guests_from_artist,
+    remove_junk,
+)
 
 
 def is_track_number(text: str) -> bool:
@@ -39,6 +44,14 @@ def parse_artist_title(filename: str) -> tuple[str, str] | None:
             return None
         return artist, title
     return None
+
+
+def filename_tag_defaults(
+    parsed: tuple[str, str], tagged_title: str
+) -> tuple[str, str]:
+    """Apply the usual stage 4 normalization to parsed filename fields."""
+    artist, title = normalize_feat_pair(remove_junk(parsed[0]), remove_junk(parsed[1]))
+    return remove_feat_guests_from_artist(artist, tagged_title or title), title
 
 
 def extract_title_from_filename(filename: str) -> str:

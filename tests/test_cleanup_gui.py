@@ -14,9 +14,11 @@ if os.name != 'nt':
 from PySide6.QtCore import QTimer  # type: ignore[import-not-found]  # noqa: E402
 
 import cleanup_gui as gui  # noqa: E402
+import deep_review  # noqa: E402
 from catalog_lookup import LookupBatch, LookupFile, SearchCandidate, SearchTerm  # noqa: E402
-from cleanup_interaction import Question, ReviewRow, StageEvent  # noqa: E402
+from cleanup_interaction import Answer, Question, ReviewRow, StageEvent  # noqa: E402
 from report_events import Operation  # noqa: E402
+from tests.test_pipeline_utils import Interactor  # noqa: E402
 from tests.test_tag_repository import write_mp3  # noqa: E402
 
 
@@ -85,6 +87,81 @@ def test_review_can_search_selected_rows_and_keep_skip_default(
     assert dialog.answer().value == ('c1', 'n')
     dialog.reject()
     dialog.deleteLater()
+    window.deleteLater()
+    app.processEvents()
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_deep_gui_opens_review_only_for_unresolved_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mixed: bool,
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    collection = tmp_path / 'collection'
+    collection.mkdir()
+    local = write_mp3(collection / 'Artist - Local title.mp3', artist='artist')
+    expected: set[Path] = set()
+    if mixed:
+        expected = {
+            write_mp3(
+                collection / 'Filename Artist - Song.mp3',
+                artist='Tag Artist',
+                title='Song',
+            ),
+            write_mp3(
+                collection / 'Filename Artist - Partial title.mp3', artist='Tag Artist'
+            ),
+            write_mp3(
+                collection / 'Fixture - Full title.mp3', artist='Fixture', title='Full'
+            ),
+            write_mp3(collection / 'Track 7.mp3', artist='Fixture'),
+        }
+    calls: list[SearchTerm] = []
+
+    def fetch(term: SearchTerm, _stop: Event) -> tuple[SearchCandidate, ...]:
+        calls.append(term)
+        return ()
+
+    monkeypatch.setattr(
+        deep_review, 'LookupBatch', lambda files: LookupBatch(files, fetch=fetch)
+    )
+    reviewed: set[Path] = set()
+
+    def ask(question: Question, _stop: Event) -> Answer:
+        if question.kind == 'mismatch_review':
+            reviewed.update(row.path for row in question.rows)
+            assert question.lookup is not None
+            unavailable = next(
+                i for i, row in enumerate(question.rows) if row.path.stem == 'Track 7'
+            )
+            assert unavailable not in question.lookup.files
+            assert 'Поиск iTunes пропущен' in question.rows[unavailable].description
+            dialog = gui.PreviewDialog(question, window, dry_run=True)
+            table = dialog.findChild(gui.QTableWidget)
+            assert table is not None and table.item(unavailable, 3) is None
+            assert all(action.currentData() == 'n' for action in dialog.review_actions)
+            dialog.deleteLater()
+            return dialog.answer()
+        return (
+            Answer(()) if question.input_kind == 'exclude' else Answer(question.default)
+        )
+
+    result = gui.run_cleanup(
+        collection,
+        mode='deep',
+        dry_run=True,
+        interactor=Interactor(),
+        report_directory=tmp_path / 'logs',
+        ask=ask,
+    )
+    assert result.status == 'completed'
+    assert result.report_path is not None
+    report = result.report_path.read_text(encoding='utf-8')
+    assert ('потеря окончания названия' in report) == mixed
+    assert reviewed == expected and not calls
+    assert local.exists()
     window.deleteLater()
     app.processEvents()
 
