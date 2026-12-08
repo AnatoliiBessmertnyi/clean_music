@@ -13,14 +13,13 @@ from interactor import UserInteractor
 from naming import (
     build_safe_filename,
     normalize_dash,
-    normalize_feat_pair,
     normalize_filename_stem,
     preserve_name_qualifiers,
-    remove_feat_guests_from_artist,
     remove_junk,
 )
 from parsing import (
     extract_title_from_filename,
+    filename_tag_defaults,
     parse_artist_title,
 )
 from pipeline_utils import (
@@ -228,11 +227,7 @@ class TagWritingStage:
             tags = metadata.tags
             if tags is None or metadata.status is ReadStatus.COMPLETE:
                 continue
-            artist, title = parsed
-            artist = remove_junk(artist)
-            title = remove_junk(title)
-            artist, title = normalize_feat_pair(artist, title)
-            artist = remove_feat_guests_from_artist(artist, tags.title or title)
+            artist, title = filename_tag_defaults(parsed, tags.title)
             tags_to_write.append(
                 (f, metadata, tags.artist or artist, tags.title or title)
             )

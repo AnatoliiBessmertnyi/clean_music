@@ -366,7 +366,7 @@ def test_deep_catalog_fill_requires_confirmation(
     from audio_verification import audio_signature, find_ffprobe
     from catalog_lookup import LookupBatch, SearchTerm
 
-    path = tmp_path / 'Artist - Fixture Song.mp3'
+    path = tmp_path / '01 - Fixture Song.mp3'
     ctx = SessionContext(dry_run=dry_run, debug=False, deep=True, target_dir=tmp_path)
     if dry_run:
         path.write_bytes(b'synthetic')

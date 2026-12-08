@@ -4,9 +4,11 @@ import json
 import os
 import shutil
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+import deep_review
 from file_state import inspect_file
 from pipeline_utils import WSL_MODIFICATION_DISABLED
 from recovery_store import DIRECTORY_NAME
@@ -17,6 +19,39 @@ from tests.test_mvp_acceptance import snapshot
 from tests.test_tag_publication import synthetic_audio, windows
 from tests.test_tag_repository import write_mp3
 from user_settings import load_mode, save_mode, settings_path
+
+
+@windows
+def test_deep_cli_catalog_review_skips_locally_resolved_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / 'collection'
+    root.mkdir()
+    write_mp3(root / 'Artist - Local title.mp3', artist='artist', title='')
+    write_mp3(root / 'Filename Artist - Song.mp3', artist='Tag Artist', title='Song')
+    write_mp3(root / 'Fixture - Full title.mp3', artist='Fixture', title='Full')
+    write_mp3(root / 'Track 7.mp3', artist='Fixture', title='')
+    batch = Mock()
+    monkeypatch.setattr(deep_review, 'LookupBatch', batch)
+    batch.return_value.files = {0: None, 1: None}
+    batch.return_value.poll.return_value = ()
+
+    _, report = run_cli(
+        tmp_path, monkeypatch, ['deep', 'run', str(root), '', 'y', 'n'], dry_run=True
+    )
+    output = capsys.readouterr().out
+    assert 'Filename Artist - Song.mp3 | Tag Artist - Song' in output
+    assert 'Track 7.mp3 | Fixture — (нет названия)' in output
+    assert 'Поиск iTunes пропущен' in output
+    assert 'потеря окончания названия' in report
+    assert 'Local title.mp3 |' not in output
+    assert {file.source.name for file in batch.call_args.args[0].values()} == {
+        'Filename Artist - Song.mp3',
+        'Fixture - Full title.mp3',
+    }
+    batch.return_value.start.assert_not_called()
 
 
 @pytest.mark.parametrize('deep', [False, True], ids=['safe', 'deep'])

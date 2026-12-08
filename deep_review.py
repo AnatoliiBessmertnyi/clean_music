@@ -6,7 +6,13 @@ from cleanup_interaction import ReviewRow, ask_cleanup, review_cleanup
 from context import SessionContext
 from file_operations import FileExecutor
 from interactor import UserInteractor
-from parsing import extract_title_from_filename, parse_artist_title, tags_from_filename
+from naming import build_safe_filename
+from parsing import (
+    extract_title_from_filename,
+    filename_tag_defaults,
+    parse_artist_title,
+    tags_from_filename,
+)
 from tag_repository import AudioTags, MetadataRead, ReadStatus, TagRepository
 
 _file_executor = FileExecutor()
@@ -54,7 +60,7 @@ def review_deep(
             continue
         tags = metadata.tags
         assert tags is not None
-        if _lookup_term(path, tags) is None:
+        if _resolved_by_filename(path, tags):
             continue
         expected_by_path[path] = metadata
         reason = ctx.get_block_reason(path)
@@ -71,7 +77,14 @@ def review_deep(
     for index, row in enumerate(rows):
         metadata = expected_by_path[row.path]
         tags = metadata.tags
-        if tags is None or (term := _lookup_term(row.path, tags)) is None:
+        assert tags is not None
+        term = _lookup_term(row.path, tags)
+        if isinstance(term, str):
+            rows[index] = ReviewRow(
+                row.path,
+                f'{row.description}\nПоиск iTunes пропущен: {term}.',
+                row.actions,
+            )
             continue
         record = ctx.registry.track(row.path)
         duration = metadata.info.duration if metadata.info else None
@@ -129,7 +142,21 @@ def review_deep(
             )
 
 
-def _lookup_term(path: Path, tags: AudioTags) -> SearchTerm | None:
+def _resolved_by_filename(path: Path, tags: AudioTags) -> bool:
+    parsed = parse_artist_title(path.stem)
+    if parsed is None:
+        return False
+    artist, title = filename_tag_defaults(parsed, tags.title)
+    if not artist or not title:
+        return False
+    from_name = build_safe_filename(artist, title, path.suffix)
+    with_tags = build_safe_filename(
+        tags.artist or artist, tags.title or title, path.suffix
+    )
+    return from_name.casefold() == with_tags.casefold()
+
+
+def _lookup_term(path: Path, tags: AudioTags) -> SearchTerm | str:
     parsed = parse_artist_title(path.stem)
     artist, title = parsed or ('', '')
     if not title:
@@ -138,11 +165,13 @@ def _lookup_term(path: Path, tags: AudioTags) -> SearchTerm | None:
             title = extracted
     title = _query_value(tags.title, title)
     artist = _query_value(tags.artist, artist)
-    if not title or any(
+    if not title:
+        return 'нет пригодного названия'
+    if any(
         value.startswith(('/', '\\')) or PureWindowsPath(value).drive or '://' in value
         for value in (title, artist)
     ):
-        return None
+        return 'данные похожи на путь'
     return SearchTerm(title, artist)
 
 
