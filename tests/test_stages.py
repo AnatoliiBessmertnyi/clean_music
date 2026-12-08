@@ -230,7 +230,7 @@ def test_manual_artist_keeps_case_through_console(
     admit(ctx, source)
     ctx.missing_files = [source]
     monkeypatch.setattr(stages, 'modification_allowed', Mock(return_value=True))
-    monkeypatch.setattr('builtins.input', Mock(side_effect=['Y', 'McCartney']))
+    monkeypatch.setattr('builtins.input', Mock(side_effect=['Y', 'McCartney', 'Song']))
 
     [current] = stages.ManualInputStage().execute(
         [source], ctx, repo, ConsoleInteractor()
@@ -238,6 +238,72 @@ def test_manual_artist_keeps_case_through_console(
 
     assert current.name == 'McCartney - Song.mp3'
     assert repo.get_tags(current).tags == AudioTags('McCartney', 'Song')
+
+
+@windows
+@pytest.mark.parametrize(
+    ('stem', 'existing', 'answers', 'expected'),
+    [
+        (
+            'Artist feat. Guest - Track',
+            AudioTags('', ''),
+            ['n', '', 'Artist'],
+            AudioTags('Artist', 'Track (feat. Guest)'),
+        ),
+        (
+            'Unstructured filename',
+            AudioTags('', ''),
+            ['', 'Artist', 'Manual Title'],
+            AudioTags('Artist', 'Manual Title'),
+        ),
+        ('Unstructured filename', AudioTags('', ''), ['', 'Artist', ' '], None),
+        (
+            'Unstructured filename',
+            AudioTags('Tagged Artist', ''),
+            ['', 'Manual Title'],
+            AudioTags('Tagged Artist', 'Manual Title'),
+        ),
+        (
+            'Unstructured filename',
+            AudioTags('', 'Tagged Title'),
+            ['', 'Artist'],
+            AudioTags('Artist', 'Tagged Title'),
+        ),
+    ],
+)
+def test_deep_manual_input_writes_only_missing_tags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stem: str,
+    existing: AudioTags,
+    answers: list[str],
+    expected: AudioTags | None,
+) -> None:
+    source = tmp_path / f'{stem}.mp3'
+    synthetic_audio(source, artist=existing.artist, title=existing.title)
+    original = source.read_bytes()
+    repo, ui = TagRepository(), Interactor()
+    prompt = Mock(side_effect=answers)
+    monkeypatch.setattr(ui, 'prompt', prompt)
+    store = RecoveryStore(tmp_path)
+    ctx = SessionContext(False, False, target_dir=tmp_path, recovery=store, deep=True)
+    admit(ctx, source)
+    pipeline = AudioProcessingPipeline(
+        [stages.TagWritingStage(), stages.ManualInputStage()]
+    )
+
+    with store.session():
+        [current] = pipeline.run([source], ctx, repo, ui)
+
+    assert prompt.call_count == len(answers)
+    if stem == 'Artist feat. Guest - Track':
+        assert any('Записать теги?' in message for message in ui.messages)
+        assert '  Название из имени: Track (feat. Guest)' in ui.messages
+    assert repo.read_tags_uncached(current).tags == (expected or existing)
+    assert ctx.get_stat('manual_input') == int(expected is not None)
+    if expected is None:
+        assert current == source
+        assert source.read_bytes() == original
 
 
 def test_manual_input_skips_metadata_read_error(tmp_path: Path) -> None:
@@ -804,7 +870,7 @@ def test_missing_file_uses_model_path_and_disappeared_file_stays_out(
         current
     ]
     assert ctx.missing_files == [current]
-    monkeypatch.setattr(ui, 'prompt', Mock(side_effect=['', 'Artist']))
+    monkeypatch.setattr(ui, 'prompt', Mock(side_effect=['', 'Artist', 'Track Name']))
     assert stages.ManualInputStage().execute(
         [original, current, gone], ctx, repo, ui
     ) == [final]
