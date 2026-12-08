@@ -24,6 +24,7 @@ def main() -> None:
 
     build = root / 'build' / 'windows-package'
     dist = root / 'dist' / 'windows-package'
+    icon = root / 'assets' / 'fonotakt.ico'
     subprocess.run(
         [
             sys.executable,
@@ -34,6 +35,10 @@ def main() -> None:
             '--onedir',
             '--windowed',
             '--noupx',
+            '--icon',
+            str(icon),
+            '--add-data',
+            f'{icon}:assets',
             '--name',
             'clean_music',
             '--distpath',

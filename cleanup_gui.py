@@ -21,7 +21,7 @@ from PySide6.QtCore import (  # type: ignore[import-not-found]
     Signal,
     Slot,
 )
-from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QFont  # type: ignore[import-not-found]
+from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QFont, QIcon  # type: ignore[import-not-found]
 from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QAbstractItemView,
     QApplication,
@@ -429,13 +429,12 @@ class PreviewWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle('clean_music')
+        self.setWindowTitle('Фонотакт')
         self.resize(1190, 690)
         self.setMinimumSize(820, 560)
         self.cancellation = Event()
         self.running = False
-        self.dry_run = True
-        self.preview_selection: tuple[str, Mode] | None = None
+        self.dry_run = False
         self.completed_stages = 0
         self.total_stages = 0
         self.report_path: Path | None = None
@@ -475,10 +474,9 @@ class PreviewWindow(QMainWindow):
         self.preview.clicked.connect(self.start_preview)
         controls.addWidget(self.preview)
         self.directory.textChanged.connect(self.update_apply)
-        self.modes.buttonToggled.connect(self.update_apply)
         layout.addWidget(self.controls)
 
-        self.heading = QLabel('Предпросмотр очистки')
+        self.heading = QLabel('Очистка коллекции')
         self.heading.setObjectName('heading')
         self.summary = QLabel()
         self.summary.setWordWrap(True)
@@ -564,7 +562,6 @@ class PreviewWindow(QMainWindow):
         if path:
             self.directory.setText(path)
             self.directory.setToolTip(path)
-            self.preview.setEnabled(True)
 
     @Slot()
     def start_preview(self) -> None:
@@ -576,13 +573,13 @@ class PreviewWindow(QMainWindow):
 
     @Slot()
     def update_apply(self) -> None:
-        directory, mode = self.selection()
-        self.apply.setEnabled(
-            bool(directory)
+        available = (
+            bool(self.directory.text())
             and not self.running
             and not self.export_page.running
-            and (mode == 'deep' or self.preview_selection == (directory, mode))
         )
+        self.apply.setEnabled(available)
+        self.preview.setEnabled(available)
 
     @Slot()
     def start_apply(self) -> None:
@@ -609,7 +606,6 @@ class PreviewWindow(QMainWindow):
         if self.running or self.export_page.running or not directory:
             return
         self.dry_run = dry_run
-        self.preview_selection = None
         self.running = True
         self.tabs.setTabEnabled(1, False)
         self.update_apply()
@@ -690,8 +686,6 @@ class PreviewWindow(QMainWindow):
         self.open_report.setEnabled(self.report_path is not None)
         self.save_report.setEnabled(self.report_path is not None)
         status = result.status if result else 'failed'
-        if self.dry_run and status == 'completed':
-            self.preview_selection = self.selection()
         self.update_apply()
         self.heading.setText(
             {
@@ -844,6 +838,10 @@ def main() -> int:
         sys.stderr.write('Графический клиент доступен в Windows.\n')
         return 1
     app = QApplication(sys.argv)
+    app.setApplicationDisplayName('Фонотакт')
+    app.setWindowIcon(
+        QIcon(str(Path(__file__).resolve().parent / 'assets' / 'fonotakt.ico'))
+    )
     app.setStyle('Fusion')
     app.setFont(QFont('Segoe UI', 10))
     window = PreviewWindow()

@@ -43,6 +43,27 @@ def test_review_dialog_defaults_to_skip_and_can_undo_selection() -> None:
     app.processEvents()
 
 
+def test_safe_cleanup_runs_without_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    dry_runs: list[bool] = []
+
+    def record_run(*, dry_run: bool) -> None:
+        dry_runs.append(dry_run)
+
+    monkeypatch.setattr(window, 'start_run', record_run)
+    assert window.safe.isChecked() and not window.dry_run
+    assert not window.apply.isEnabled() and not window.preview.isEnabled()
+    window.directory.setText(str(tmp_path))
+    window.apply.click()
+    window.preview.click()
+    assert dry_runs == [False, True]
+    window.deleteLater()
+    app.processEvents()
+
+
 def test_review_can_search_selected_rows_and_keep_skip_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -218,7 +239,7 @@ def test_real_run(
         assert questions and set(questions) == {'Решение для предпросмотра'}
         assert all(path.read_bytes() == data for path, data in original_bytes.items())
     else:
-        assert window.preview_selection is None and window.report_path is None
+        assert window.report_path is None
     assert window.apply.isEnabled()
     window.apply.click()
     assert not window.running
