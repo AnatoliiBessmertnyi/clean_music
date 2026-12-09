@@ -144,13 +144,16 @@ def review_cleanup(
     interactor: UserInteractor,
     rows: tuple[ReviewRow, ...],
     lookup: LookupBatch | None = None,
+    *,
+    kind: str = 'mismatch_review',
+    title: str | None = None,
 ) -> dict[int, str]:
     selected: dict[int, str] = {}
     if isinstance(interactor, CleanupInteractor) and interactor.ask is not None:
         interactor.check_cancelled()
         answer = interactor.ask(
             Question(
-                'mismatch_review', 'Спорные случаи', '', (), (), 'review', rows, lookup
+                kind, title or 'Спорные случаи', '', (), (), 'review', rows, lookup
             ),
             interactor.cancellation,
         )
@@ -168,6 +171,8 @@ def review_cleanup(
             }
         return selected
 
+    if title:
+        interactor.display(title)
     for index, row in enumerate(rows, 1):
         interactor.display(f'{index}. {row.path.name} | {row.description}')
         for action, label in row.actions:
@@ -185,7 +190,7 @@ def review_cleanup(
             interactor,
             'Номер и действие (например 2 t), n — снять выбор строки, '
             'Enter — к подтверждению, q — пропустить все: ',
-            kind='mismatch_review',
+            kind=kind,
         )
         if not command:
             return selected

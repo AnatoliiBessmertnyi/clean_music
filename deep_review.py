@@ -156,6 +156,76 @@ def _resolved_by_filename(path: Path, tags: AudioTags) -> bool:
     return from_name.casefold() == with_tags.casefold()
 
 
+def review_missing_tags(
+    path: Path,
+    metadata: MetadataRead,
+    ctx: SessionContext,
+    interactor: UserInteractor,
+) -> AudioTags | None:
+    """Return original tags for manual input, confirmed catalog tags, or skip."""
+    tags = metadata.tags
+    assert tags is not None
+    term = _lookup_term(path, tags)
+    if isinstance(term, str):
+        return tags
+
+    choice = ask_cleanup(
+        interactor,
+        '  Ввод вручную [m], сверка с каталогом [s], пропустить [n]: ',
+        kind='manual_catalog_mode',
+        default='m',
+        options=(
+            ('m', 'Ввести вручную'),
+            ('s', 'Сверить с каталогом'),
+            ('n', 'Пропустить'),
+        ),
+        paths=(path,),
+    )
+    if choice != 's':
+        return tags if choice in ('', 'm') else None
+
+    duration = metadata.info.duration if metadata.info else None
+    lookup = LookupBatch(
+        {
+            0: LookupFile(
+                term,
+                ctx.registry.physical_path(ctx.registry.track(path)),
+                tags.artist,
+                tags.title,
+                True,
+                round(duration * 1000) if duration else None,
+            )
+        }
+    )
+    row = ReviewRow(
+        path, f'Предположение: {term.artist or "(нет исполнителя)"} — {term.title}', ()
+    )
+    try:
+        selected = review_cleanup(
+            interactor,
+            (row,),
+            lookup,
+            kind='manual_catalog_review',
+            title='Сверка с каталогом. Без выбора кандидата откроется ручной ввод.',
+        )
+    finally:
+        lookup.stop()
+    if 0 not in selected:
+        return tags
+
+    artist, title = lookup.results[0].values[int(selected[0][1:]) - 1]
+    summary = f'  Исполнитель: {artist}\n  Название: {title}'
+    confirm = ask_cleanup(
+        interactor,
+        f'{summary}\nЗаписать пустые теги? (y/n) [n]: ',
+        kind='manual_catalog_confirm',
+        default='n',
+        options=(('y', 'Записать'), ('n', 'Пропустить')),
+        paths=(path,),
+    )
+    return AudioTags(artist, title) if confirm == 'y' else None
+
+
 def _lookup_term(path: Path, tags: AudioTags) -> SearchTerm | str:
     parsed = parse_artist_title(path.stem)
     artist, title = parsed or ('', '')

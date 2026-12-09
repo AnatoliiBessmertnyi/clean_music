@@ -9,6 +9,7 @@ from config import (
     INVALID_FILENAME_CHARS,
 )
 from context import SessionContext
+from deep_review import review_missing_tags
 from interactor import UserInteractor
 from naming import (
     build_safe_filename,
@@ -571,6 +572,11 @@ class ManualInputStage:
             if not modification_allowed(f, ctx, interactor):
                 continue
             interactor.display(f'\n  Файл: {f.name}')
+            if ctx.deep:
+                selected_tags = review_missing_tags(f, metadata, ctx, interactor)
+                if selected_tags is None:
+                    continue
+                tags = selected_tags
             artist = tags.artist
             title = tags.title
             if not artist:
@@ -601,7 +607,7 @@ class ManualInputStage:
                 continue
 
             current_metadata = repo.get_tags(f)
-            if current_metadata != metadata:
+            if current_metadata != metadata or current_metadata.stamp != metadata.stamp:
                 reason = current_metadata.error or 'метаданные изменились после выбора'
                 interactor.display_error(f'{f.name}: запись тегов пропущена: {reason}')
                 continue
