@@ -18,7 +18,6 @@ from naming import (
     remove_junk,
 )
 from parsing import (
-    extract_title_from_filename,
     filename_tag_defaults,
     parse_artist_title,
 )
@@ -571,12 +570,16 @@ class ManualInputStage:
             assert tags is not None
             if not modification_allowed(f, ctx, interactor):
                 continue
-            title = tags.title or extract_title_from_filename(f.stem)
             interactor.display(f'\n  Файл: {f.name}')
             artist = tags.artist
+            title = tags.title
             if not artist:
-                title_label = 'Название из тега' if tags.title else 'Название из имени'
-                interactor.display(f'  {title_label}: {title}')
+                if title:
+                    interactor.display(f'  Название из тега: {title}')
+                elif (parsed := parse_artist_title(f.stem)) is not None:
+                    _, title = filename_tag_defaults(parsed, '')
+                    if title:
+                        interactor.display(f'  Название из имени: {title}')
                 artist = ask_cleanup(
                     interactor,
                     '  Введите исполнителя (Enter - пропустить): ',
@@ -586,7 +589,7 @@ class ManualInputStage:
                 ).strip()
             if not artist:
                 continue
-            if not tags.title and (tags.artist or not title):
+            if not title:
                 title = ask_cleanup(
                     interactor,
                     '  Введите название (Enter - пропустить): ',
