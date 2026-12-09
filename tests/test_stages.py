@@ -134,10 +134,13 @@ def test_tag_writing_skips_unreadable_file(
 
 
 @pytest.mark.parametrize('dry_run', [False, True])
+@pytest.mark.parametrize(
+    'tagged_title', ['Song', 'Song (feat. Other)', 'So (feat. Guest)']
+)
 def test_deep_tag_writing_skips_tags_when_rename_would_truncate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool, tagged_title: str
 ) -> None:
-    source = write_mp3(tmp_path / 'Artist feat. Guest - Song.mp3')
+    source = write_mp3(tmp_path / 'Artist feat. Guest - Song.mp3', title=tagged_title)
     before = source.read_bytes()
     repo = TagRepository()
     write_tags = Mock()
@@ -153,7 +156,42 @@ def test_deep_tag_writing_skips_tags_when_rename_would_truncate(
     write_tags.assert_not_called()
     assert tuple(tmp_path.iterdir()) == (source,)
     assert source.read_bytes() == before
-    assert repo.read_tags_uncached(source).status is ReadStatus.EMPTY
+    assert repo.read_tags_uncached(source).tags == AudioTags('', tagged_title)
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize('dry_run', [True, pytest.param(False, marks=windows)])
+def test_deep_tag_writing_moves_feat_to_title(tmp_path: Path, dry_run: bool) -> None:
+    source = tmp_path / 'Artist feat. Guest - Song.mp3'
+    if dry_run:
+        write_mp3(source)
+    else:
+        synthetic_audio(source, artist='', title='')
+    before = source.read_bytes()
+    repo = TagRepository()
+    stage = stages.TagWritingStage()
+    ctx = SessionContext(dry_run, False, deep=True)
+    admit(ctx, source)
+    with ExitStack() as stack:
+        if not dry_run:
+            ctx.recovery = RecoveryStore(tmp_path)
+            stack.enter_context(ctx.recovery.session())
+        assert stage.execute([source], ctx, repo, Interactor('n')) == [source]
+        assert source.read_bytes() == before
+        ui = Interactor()
+        [result] = stage.execute([source], ctx, repo, ui)
+
+    assert result.name == 'Artist - Song (feat. Guest).mp3'
+    assert any('Записать теги?' in message for message in ui.messages)
+    expected = AudioTags('Artist', 'Song (feat. Guest)')
+    assert repo.get_tags(result).tags == expected
+    if dry_run:
+        assert not result.exists()
+        assert source.read_bytes() == before
+        assert repo.read_tags_uncached(source).tags == AudioTags('', '')
+    else:
+        assert not source.exists()
+        assert repo.read_tags_uncached(result).tags == expected
 
 
 @pytest.mark.usefixtures('model_platform_guard')

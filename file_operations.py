@@ -13,6 +13,7 @@ from interactor import UserInteractor
 from naming import (
     feat_filename_stems,
     is_artist_digit_removal,
+    normalize_feat_pair,
     remove_junk,
     split_qualifiers,
 )
@@ -231,6 +232,15 @@ class FileExecutor:
         before = parse_artist_title(remove_junk(source.stem))
         after = parse_artist_title(remove_junk(target.stem))
         if before and after:
+            if ctx.deep:
+                artist, title = normalize_feat_pair(*before)
+                _, target_title = normalize_feat_pair(*after)
+                if (
+                    artist != before[0]
+                    and artist.casefold() == after[0].casefold()
+                    and title.casefold() == target_title.casefold()
+                ):
+                    return ''
             for field, old, new in zip(
                 ('исполнителя', 'названия'), before, after, strict=True
             ):
