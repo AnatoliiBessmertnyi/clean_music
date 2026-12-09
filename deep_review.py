@@ -18,6 +18,32 @@ from tag_repository import AudioTags, MetadataRead, ReadStatus, TagRepository
 _file_executor = FileExecutor()
 
 
+def _truncated_tag_repair(path: Path, tags: AudioTags) -> tuple[AudioTags, str] | None:
+    parsed = parse_artist_title(path.stem)
+    if parsed is None:
+        return None
+    artist, title = parsed
+    # ID3 joins multiple text values with NUL in the displayed tag.
+    old_artist, artist_separator, _ = tags.artist.casefold().partition('\0')
+    old_title, title_separator, _ = tags.title.casefold().partition('\0')
+    full_artist, full_title = artist.casefold(), title.casefold()
+    if (
+        not title_separator
+        and full_artist == old_artist
+        and full_title != old_title
+        and full_title.startswith(old_title)
+    ):
+        return AudioTags(tags.artist, title), f'title: {tags.title!r} → {title!r}'
+    if (
+        not artist_separator
+        and full_title == old_title
+        and full_artist != old_artist
+        and full_artist.startswith(old_artist)
+    ):
+        return AudioTags(artist, tags.title), f'artist: {tags.artist!r} → {artist!r}'
+    return None
+
+
 def review_deep(
     disputes: list[tuple[Path, str, str, str, str]],
     files: list[Path],
@@ -31,6 +57,7 @@ def review_deep(
 ) -> None:
     rows: list[ReviewRow] = []
     tags_from_names: dict[Path, tuple[str, str]] = {}
+    repairs: dict[Path, AudioTags] = {}
     targets: dict[Path, str] = {}
     for f, _, new_name, artist, title in disputes:
         expected = expected_by_path[f]
@@ -39,7 +66,18 @@ def review_deep(
         description = f'{original.artist} - {original.title}'
         refusal = protected.get(f) or ctx.get_block_reason(f)
         if refusal:
-            rows.append(ReviewRow(f, f'{description}\n{refusal}', ()))
+            repair = (
+                _truncated_tag_repair(f, original)
+                if f in protected and not ctx.is_path_blocked(f)
+                else None
+            )
+            repair_actions: tuple[tuple[str, str], ...] = ()
+            if repair is not None:
+                repairs[f], change = repair
+                repair_actions = (
+                    ('e', f'Дополнить только {change}, сохранив имя файла'),
+                )
+            rows.append(ReviewRow(f, f'{description}\n{refusal}', repair_actions))
             continue
         label = f'Имя: {f.name} → {new_name}'
         if (artist, title) != (original.artist, original.title):
@@ -103,30 +141,45 @@ def review_deep(
     finally:
         if lookup:
             lookup.stop()
-    if not selected:
-        return
     summary = '\n'.join(
-        f'{index + 1}. {row.path.name} | '
-        f'{dict(row.with_lookup(lookup, index).actions)[selected[index]]}'
-        for index, row in enumerate(rows)
-        if index in selected
+        f'{index + 1}. {rows[index].path.name} | '
+        f'{dict(rows[index].with_lookup(lookup, index).actions)[action]}'
+        for index, action in sorted(selected.items())
+        if action != 'e'
     )
     if (
-        ask_cleanup(
+        summary
+        and ask_cleanup(
             interactor,
             f'{summary}\nПрименить выбранные правки? (y/n) [n]: ',
             description='Применить выбранные правки?\n' + summary,
             kind='mismatch_review_confirm',
             default='n',
-            options=(('y', 'Применить'), ('n', 'Пропустить все')),
+            options=(('y', 'Применить'), ('n', 'Пропустить')),
         )
         != 'y'
     ):
-        return
+        selected = {
+            index: action for index, action in selected.items() if action == 'e'
+        }
 
     for index, action in selected.items():
         path = rows[index].path
         expected = expected_by_path[path]
+        if action == 'e':
+            change = dict(rows[index].actions)[action]
+            if (
+                ask_cleanup(
+                    interactor,
+                    f'{path.name}\n{change}\nЗаписать? (y/n) [n]: ',
+                    kind='truncated_tag_confirm',
+                    default='n',
+                    options=(('y', 'Записать'), ('n', 'Пропустить')),
+                    paths=(path,),
+                )
+                != 'y'
+            ):
+                continue
         latest = repo.get_tags(path)
         if latest != expected or latest.stamp != expected.stamp:
             interactor.display(f'{path.name}: файл изменился, правка пропущена')
@@ -134,6 +187,11 @@ def review_deep(
             rename_by_tags(path, targets[path])
         elif action == 'f':
             write_filename_tags(path, tags_from_names[path], expected)
+        elif action == 'e':
+            tags = repairs[path]
+            _file_executor.write_tags(
+                path, tags.artist, tags.title, ctx, repo, interactor, expected=expected
+            )
         elif lookup:
             values = lookup.results[index].values
             artist, title = values[int(action[1:]) - 1]
