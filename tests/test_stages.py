@@ -285,7 +285,7 @@ def test_manual_artist_keeps_case_through_console(
         (
             'Artist feat. Guest - Track',
             AudioTags('', ''),
-            ['n', '', 'Artist'],
+            ['n', '', 'm', 'Artist'],
             AudioTags('Artist', 'Track (feat. Guest)'),
         ),
         (
@@ -304,7 +304,7 @@ def test_manual_artist_keeps_case_through_console(
         (
             'Unstructured filename',
             AudioTags('', 'Tagged Title'),
-            ['', 'Artist'],
+            ['', 'm', 'Artist'],
             AudioTags('Artist', 'Tagged Title'),
         ),
     ],
@@ -317,6 +317,8 @@ def test_deep_manual_input_writes_only_missing_tags(
     answers: list[str],
     expected: AudioTags | None,
 ) -> None:
+    lookup = Mock()
+    monkeypatch.setattr('deep_review.LookupBatch', lookup)
     source = tmp_path / f'{stem}.mp3'
     synthetic_audio(source, artist=existing.artist, title=existing.title)
     original = source.read_bytes()
@@ -334,6 +336,7 @@ def test_deep_manual_input_writes_only_missing_tags(
         [current] = pipeline.run([source], ctx, repo, ui)
 
     assert prompt.call_count == len(answers)
+    lookup.assert_not_called()
     if stem == 'Artist feat. Guest - Track':
         assert any('Записать теги?' in message for message in ui.messages)
         assert '  Название из имени: Track (feat. Guest)' in ui.messages
@@ -342,6 +345,122 @@ def test_deep_manual_input_writes_only_missing_tags(
     if expected is None:
         assert current == source
         assert source.read_bytes() == original
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize(
+    ('scenario', 'dry_run'),
+    [
+        ('single', True),
+        pytest.param('single', False, marks=windows),
+        ('multiple', True),
+        ('decline', True),
+        pytest.param('decline', False, marks=windows),
+        ('empty', True),
+        ('offline', True),
+    ],
+)
+def test_final_deep_catalog_fill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, dry_run: bool
+) -> None:
+    from time import monotonic, sleep
+
+    import deep_review
+    from catalog_lookup import LookupBatch, SearchTerm
+
+    path = tmp_path / 'Artist - Typpo.mp3'
+    existing = AudioTags('Artist', '') if scenario == 'multiple' else AudioTags('', '')
+    if dry_run:
+        write_mp3(path, artist=existing.artist)
+    else:
+        synthetic_audio(path, artist=existing.artist, title='')
+    before = path.read_bytes()
+    ctx = SessionContext(dry_run, False, deep=True, target_dir=tmp_path)
+    repo, ui = TagRepository(), Interactor()
+    admit(ctx, path)
+    candidates: tuple[SearchCandidate, ...] = (
+        SearchCandidate('Artist', 'Correct Title', 'Album', None, ''),
+    )
+    if scenario == 'multiple':
+        candidates += (
+            SearchCandidate('ARTIST', 'Alternate Title', 'Other album', None, ''),
+            SearchCandidate('Other Artist', 'Another Title', 'Album', None, ''),
+        )
+    fetch = Mock(
+        return_value=() if scenario == 'empty' else candidates,
+        side_effect=OSError('offline') if scenario == 'offline' else None,
+    )
+    monkeypatch.setattr(
+        deep_review, 'LookupBatch', lambda files: LookupBatch(files, fetch=fetch)
+    )
+
+    def ask(question: Question, _stop: Event) -> Answer:
+        assert repo.read_tags_uncached(path).tags == existing
+        if question.kind == 'batch_selection':
+            return Answer('')
+        if question.kind == 'manual_catalog_mode':
+            fetch.assert_not_called()
+            return Answer('s')
+        if question.kind == 'manual_catalog_review':
+            fetch.assert_not_called()
+            assert question.rows[0].description == 'Предположение: Artist — Typpo'
+            lookup = question.lookup
+            assert lookup is not None
+            assert lookup.start((0,))
+            deadline = monotonic() + 2
+            while lookup.pending and monotonic() < deadline:
+                lookup.poll()
+                sleep(0.005)
+            result = lookup.results[0]
+            if scenario in ('empty', 'offline'):
+                assert result.message == (
+                    'Совпадений нет'
+                    if scenario == 'empty'
+                    else 'Каталог недоступен или вернул ошибку'
+                )
+                assert not result.values
+                return Answer(('n',))
+            if scenario == 'multiple':
+                assert 'Other Artist — Another Title' in result.message
+                assert result.values == (
+                    ('Artist', 'Correct Title'),
+                    ('Artist', 'Alternate Title'),
+                )
+                return Answer(('c2',))
+            assert result.values == (('Artist', 'Correct Title'),)
+            return Answer(('c1',))
+        if question.kind == 'artist':
+            assert scenario in ('empty', 'offline')
+            return Answer('Manual Artist')
+        assert question.kind == 'manual_catalog_confirm'
+        assert ('Alternate Title' if scenario == 'multiple' else 'Correct Title') in (
+            question.message
+        )
+        return Answer('' if scenario == 'decline' else 'y')
+
+    with ExitStack() as stack:
+        if not dry_run:
+            ctx.recovery = RecoveryStore(tmp_path)
+            stack.enter_context(ctx.recovery.session())
+        [current] = stages.ManualInputStage().execute(
+            [path], ctx, repo, CleanupInteractor(ui, Event(), ask)
+        )
+
+    fetch.assert_called_once()
+    assert fetch.call_args.args[0] == SearchTerm('Typpo', 'Artist')
+    expected = {
+        'single': AudioTags('Artist', 'Correct Title'),
+        'multiple': AudioTags('Artist', 'Alternate Title'),
+        'decline': existing,
+        'empty': AudioTags('Manual Artist', 'Typpo'),
+        'offline': AudioTags('Manual Artist', 'Typpo'),
+    }[scenario]
+    assert repo.get_tags(current).tags == expected
+    if dry_run or scenario == 'decline':
+        assert path.read_bytes() == before
+    else:
+        assert not path.exists()
+        assert repo.read_tags_uncached(current).tags == expected
 
 
 def test_manual_input_skips_metadata_read_error(tmp_path: Path) -> None:
