@@ -703,10 +703,13 @@ def test_recovery_at_work_id_registration(tmp_path: Path, registered: bool) -> N
 
 
 def stop_worker(root: Path, point: str) -> None:
-    source = root / 'Track.mp3'
+    truncated = point.startswith('truncated-')
+    source = root / ('Artist - Full Song.mp3' if truncated else 'Track.mp3')
     preserve_id3v1 = point.startswith('v2-only-')
     v23 = preserve_id3v1 or point.startswith('v23-')
-    point = point.removeprefix('v23-').removeprefix('v2-only-')
+    point = (
+        point.removeprefix('v23-').removeprefix('v2-only-').removeprefix('truncated-')
+    )
     final = root / 'Artist - New.mp3' if v23 else source
     store = RecoveryStore(root)
     move = tag_publication.move_open_file
@@ -743,6 +746,27 @@ def stop_worker(root: Path, point: str) -> None:
         patch.object(tag_publication, 'delete_open_file', remove),
         store.session(),
     ):
+        if truncated:
+            from stages import TagRenamingStage
+            from tests.test_pipeline_utils import admit
+
+            def ask(question: Question, _stop: Event) -> Answer:
+                if question.kind == 'mismatch_review':
+                    return Answer(('e',))
+                assert question.kind == 'truncated_tag_confirm'
+                return Answer('y')
+
+            ctx = SessionContext(
+                False, False, deep=True, target_dir=root, recovery=store
+            )
+            admit(ctx, source)
+            TagRenamingStage().execute(
+                [source],
+                ctx,
+                TagRepository(),
+                CleanupInteractor(Interactor(), Event(), ask),
+            )
+            return
         tag_publication.publish_tags(
             store,
             source,
@@ -755,6 +779,32 @@ def stop_worker(root: Path, point: str) -> None:
             preserve_id3v1=preserve_id3v1,
             expected=TagRepository().get_tags(source),
         )
+
+
+@windows
+@pytest.mark.parametrize('point', ['between', 'published'])
+def test_truncated_tag_repair_recovers_under_original_name(
+    tmp_path: Path, point: str
+) -> None:
+    source = tmp_path / 'Artist - Full Song.mp3'
+    synthetic_audio(source, title='Full')
+    original = source.read_bytes()
+    signature = audio_signature(find_ffprobe(), source)
+    run_stopped_worker(tmp_path, f'truncated-{point}')
+
+    store = RecoveryStore(tmp_path)
+    for _ in range(2):
+        with store.session():
+            recover_renames(store, SessionContext(False, False), Interactor())
+            assert not store.records()
+        assert list(tmp_path.glob('*.mp3')) == [source]
+        if point == 'between':
+            assert source.read_bytes() == original
+        else:
+            assert TagRepository().read_tags_uncached(source).tags == AudioTags(
+                'Artist', 'Full Song'
+            )
+            assert audio_signature(find_ffprobe(), source) == signature
 
 
 @windows
