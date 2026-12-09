@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
 from cleanup_interaction import Answer, Question, StageEvent
 from cleanup_runner import CleanupResult, run_cleanup
 from export_gui import ExportPage
+from gui_icons import gui_icon
 from preview_results import PreviewRow, preview_rows
 from report_events import Operation
 from run_report import FileChange
@@ -72,6 +73,19 @@ OPERATION_NAMES = {
     'recovery': 'Восстановление',
     'scan': 'Сканирование',
     'selection': 'Выбор файлов',
+}
+RESULT_ICONS = {
+    'успех': 'success',
+    'пропуск': 'skip',
+    'конфликт': 'warning',
+    'неопределённость': 'warning',
+    'отказ': 'error',
+    'блокировка': 'error',
+    'ошибка проверки': 'error',
+    'ошибка проверки: файловый объект заменён': 'error',
+    'результат удаления неопределён': 'warning',
+    'отсутствует после запуска (удаление не подтверждено)': 'warning',
+    'нет исходного снимка': 'warning',
 }
 type ResultRow = PreviewRow | FileChange | Operation
 STYLESHEET = """
@@ -140,7 +154,7 @@ class PreviewTable(QAbstractTableModel):
         self,
         index: QModelIndex | QPersistentModelIndex,
         role: int = Qt.ItemDataRole.DisplayRole,
-    ) -> str | QColor | None:
+    ) -> str | QColor | QIcon | None:
         if not index.isValid():
             return None
         row = self.rows[index.row()]
@@ -148,6 +162,14 @@ class PreviewTable(QAbstractTableModel):
         status = row.result if isinstance(row, Operation) else row.status
         if role == Qt.ItemDataRole.DisplayRole:
             return path.name if index.column() == 0 else status
+        if role == Qt.ItemDataRole.DecorationRole and index.column() == 1:
+            if isinstance(row, PreviewRow):
+                if row.conflict:
+                    return gui_icon('warning')
+                if row.skipped:
+                    return gui_icon('skip')
+            elif icon := RESULT_ICONS.get(status):
+                return gui_icon(icon)
         if role == Qt.ItemDataRole.ToolTipRole:
             if index.column() == 0:
                 return str(path)
@@ -261,8 +283,8 @@ class PreviewDialog(QDialog):
         layout.addWidget(details)
         controls = QHBoxLayout()
         select_all = QPushButton('Отметить доступные')
-        search = QPushButton('Найти данные для выбранных')
-        stop = QPushButton('Остановить поиск')
+        search = QPushButton(gui_icon('search'), 'Найти данные для выбранных')
+        stop = QPushButton(gui_icon('stop'), 'Остановить поиск')
         stop.setEnabled(False)
         for button in (select_all, search, stop):
             button.setAutoDefault(False)
@@ -457,7 +479,7 @@ class PreviewWindow(QMainWindow):
         self.directory.setReadOnly(True)
         self.directory.setPlaceholderText('Выберите локальную папку NTFS')
         controls.addWidget(self.directory, 1)
-        choose = QPushButton('Выбрать…')
+        choose = QPushButton(gui_icon('folder'), 'Выбрать…')
         choose.clicked.connect(self.choose_directory)
         controls.addWidget(choose)
         controls.addWidget(QLabel('Режим'))
@@ -468,7 +490,7 @@ class PreviewWindow(QMainWindow):
             self.modes.addButton(button)
             controls.addWidget(button)
         self.safe.setChecked(True)
-        self.preview = QPushButton('Предпросмотр (dry-run)')
+        self.preview = QPushButton(gui_icon('preview'), 'Предпросмотр (dry-run)')
         self.preview.setObjectName('preview')
         self.preview.setEnabled(False)
         self.preview.clicked.connect(self.start_preview)
@@ -526,19 +548,19 @@ class PreviewWindow(QMainWindow):
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         footer.addWidget(self.message, 1)
-        self.open_report = QPushButton('Открыть отчёт')
+        self.open_report = QPushButton(gui_icon('report'), 'Открыть отчёт')
         self.open_report.setEnabled(False)
         self.open_report.clicked.connect(self.show_report)
         footer.addWidget(self.open_report)
-        self.save_report = QPushButton('Сохранить копию…')
+        self.save_report = QPushButton(gui_icon('copy'), 'Сохранить копию…')
         self.save_report.setEnabled(False)
         self.save_report.clicked.connect(self.copy_report)
         footer.addWidget(self.save_report)
-        self.apply = QPushButton('Очистить…')
+        self.apply = QPushButton(gui_icon('clean'), 'Очистить…')
         self.apply.setEnabled(False)
         self.apply.clicked.connect(self.start_apply)
         footer.addWidget(self.apply)
-        self.stop = QPushButton('Остановить')
+        self.stop = QPushButton(gui_icon('stop'), 'Остановить')
         self.stop.setEnabled(False)
         self.stop.clicked.connect(self.cancel_run)
         footer.addWidget(self.stop)
