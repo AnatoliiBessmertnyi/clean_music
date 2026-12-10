@@ -322,9 +322,10 @@ def test_rejects_truncation_after_name_normalization(
         write_mp3(root / f'{name}.mp3', artist=artist, title=title)
     before = snapshot(root)
     start = ['deep', 'run'] if mode == 'deep' else ['safe']
+    review = [''] if mode == 'deep' else []
     for dry_run in (True, False):
         _, report = run_cli(
-            tmp_path, monkeypatch, [*start, str(root), 'y'], dry_run=dry_run
+            tmp_path, monkeypatch, [*start, str(root), 'y', *review], dry_run=dry_run
         )
         blocks = [
             op for op in report_operations(report) if op.get('result') == 'блокировка'

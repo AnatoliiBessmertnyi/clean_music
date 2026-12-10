@@ -278,6 +278,7 @@ def test_tag_model_matches_successful_cli_run(
         cli.main()
         [report] = set(logs.glob('run-*.log')) - existing
         output = capsys.readouterr().out
+        assert 'iTunes: поиск доступен' not in output
         assert str(report) in output
         assert "('artist', 'song')" in output
         assert ('Будущие размер и байты неизвестны' in output) == dry_run

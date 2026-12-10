@@ -4,11 +4,14 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
 
 import stages
+from catalog_lookup import SearchCandidate
+from cleanup_interaction import Answer, CleanupInteractor, Question
 from context import SessionContext
 from file_operations import FileExecutor
 from file_state import FileRecord, OperationStatus
@@ -131,10 +134,13 @@ def test_tag_writing_skips_unreadable_file(
 
 
 @pytest.mark.parametrize('dry_run', [False, True])
+@pytest.mark.parametrize(
+    'tagged_title', ['Song', 'Song (feat. Other)', 'So (feat. Guest)']
+)
 def test_deep_tag_writing_skips_tags_when_rename_would_truncate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool, tagged_title: str
 ) -> None:
-    source = write_mp3(tmp_path / 'Artist feat. Guest - Song.mp3')
+    source = write_mp3(tmp_path / 'Artist feat. Guest - Song.mp3', title=tagged_title)
     before = source.read_bytes()
     repo = TagRepository()
     write_tags = Mock()
@@ -150,7 +156,42 @@ def test_deep_tag_writing_skips_tags_when_rename_would_truncate(
     write_tags.assert_not_called()
     assert tuple(tmp_path.iterdir()) == (source,)
     assert source.read_bytes() == before
-    assert repo.read_tags_uncached(source).status is ReadStatus.EMPTY
+    assert repo.read_tags_uncached(source).tags == AudioTags('', tagged_title)
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize('dry_run', [True, pytest.param(False, marks=windows)])
+def test_deep_tag_writing_moves_feat_to_title(tmp_path: Path, dry_run: bool) -> None:
+    source = tmp_path / 'Artist feat. Guest - Song.mp3'
+    if dry_run:
+        write_mp3(source)
+    else:
+        synthetic_audio(source, artist='', title='')
+    before = source.read_bytes()
+    repo = TagRepository()
+    stage = stages.TagWritingStage()
+    ctx = SessionContext(dry_run, False, deep=True)
+    admit(ctx, source)
+    with ExitStack() as stack:
+        if not dry_run:
+            ctx.recovery = RecoveryStore(tmp_path)
+            stack.enter_context(ctx.recovery.session())
+        assert stage.execute([source], ctx, repo, Interactor('n')) == [source]
+        assert source.read_bytes() == before
+        ui = Interactor()
+        [result] = stage.execute([source], ctx, repo, ui)
+
+    assert result.name == 'Artist - Song (feat. Guest).mp3'
+    assert any('Записать теги?' in message for message in ui.messages)
+    expected = AudioTags('Artist', 'Song (feat. Guest)')
+    assert repo.get_tags(result).tags == expected
+    if dry_run:
+        assert not result.exists()
+        assert source.read_bytes() == before
+        assert repo.read_tags_uncached(source).tags == AudioTags('', '')
+    else:
+        assert not source.exists()
+        assert repo.read_tags_uncached(result).tags == expected
 
 
 @pytest.mark.usefixtures('model_platform_guard')
@@ -227,7 +268,7 @@ def test_manual_artist_keeps_case_through_console(
     admit(ctx, source)
     ctx.missing_files = [source]
     monkeypatch.setattr(stages, 'modification_allowed', Mock(return_value=True))
-    monkeypatch.setattr('builtins.input', Mock(side_effect=['Y', 'McCartney']))
+    monkeypatch.setattr('builtins.input', Mock(side_effect=['Y', 'McCartney', 'Song']))
 
     [current] = stages.ManualInputStage().execute(
         [source], ctx, repo, ConsoleInteractor()
@@ -235,6 +276,193 @@ def test_manual_artist_keeps_case_through_console(
 
     assert current.name == 'McCartney - Song.mp3'
     assert repo.get_tags(current).tags == AudioTags('McCartney', 'Song')
+
+
+@windows
+@pytest.mark.parametrize(
+    ('stem', 'existing', 'answers', 'expected'),
+    [
+        (
+            'Artist feat. Guest - Track',
+            AudioTags('', ''),
+            ['n', '', 'm', 'Artist'],
+            AudioTags('Artist', 'Track (feat. Guest)'),
+        ),
+        (
+            'Unstructured filename',
+            AudioTags('', ''),
+            ['', 'Artist', 'Manual Title'],
+            AudioTags('Artist', 'Manual Title'),
+        ),
+        ('Unstructured filename', AudioTags('', ''), ['', 'Artist', ' '], None),
+        (
+            'Unstructured filename',
+            AudioTags('Tagged Artist', ''),
+            ['', 'Manual Title'],
+            AudioTags('Tagged Artist', 'Manual Title'),
+        ),
+        (
+            'Unstructured filename',
+            AudioTags('', 'Tagged Title'),
+            ['', 'm', 'Artist'],
+            AudioTags('Artist', 'Tagged Title'),
+        ),
+    ],
+)
+def test_deep_manual_input_writes_only_missing_tags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stem: str,
+    existing: AudioTags,
+    answers: list[str],
+    expected: AudioTags | None,
+) -> None:
+    lookup = Mock()
+    monkeypatch.setattr('deep_review.LookupBatch', lookup)
+    source = tmp_path / f'{stem}.mp3'
+    synthetic_audio(source, artist=existing.artist, title=existing.title)
+    original = source.read_bytes()
+    repo, ui = TagRepository(), Interactor()
+    prompt = Mock(side_effect=answers)
+    monkeypatch.setattr(ui, 'prompt', prompt)
+    store = RecoveryStore(tmp_path)
+    ctx = SessionContext(False, False, target_dir=tmp_path, recovery=store, deep=True)
+    admit(ctx, source)
+    pipeline = AudioProcessingPipeline(
+        [stages.TagWritingStage(), stages.ManualInputStage()]
+    )
+
+    with store.session():
+        [current] = pipeline.run([source], ctx, repo, ui)
+
+    assert prompt.call_count == len(answers)
+    lookup.assert_not_called()
+    if stem == 'Artist feat. Guest - Track':
+        assert any('Записать теги?' in message for message in ui.messages)
+        assert '  Название из имени: Track (feat. Guest)' in ui.messages
+    assert repo.read_tags_uncached(current).tags == (expected or existing)
+    assert ctx.get_stat('manual_input') == int(expected is not None)
+    if expected is None:
+        assert current == source
+        assert source.read_bytes() == original
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize(
+    ('scenario', 'dry_run'),
+    [
+        ('single', True),
+        pytest.param('single', False, marks=windows),
+        ('multiple', True),
+        ('decline', True),
+        pytest.param('decline', False, marks=windows),
+        ('empty', True),
+        ('offline', True),
+    ],
+)
+def test_final_deep_catalog_fill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, dry_run: bool
+) -> None:
+    from time import monotonic, sleep
+
+    import deep_review
+    from catalog_lookup import LookupBatch, SearchTerm
+
+    if os.name != 'nt':
+        monkeypatch.setattr(stages, 'modification_allowed', Mock(return_value=True))
+    path = tmp_path / 'Artist - Typpo.mp3'
+    existing = AudioTags('Artist', '') if scenario == 'multiple' else AudioTags('', '')
+    if dry_run:
+        write_mp3(path, artist=existing.artist)
+    else:
+        synthetic_audio(path, artist=existing.artist, title='')
+    before = path.read_bytes()
+    ctx = SessionContext(dry_run, False, deep=True, target_dir=tmp_path)
+    repo, ui = TagRepository(), Interactor()
+    admit(ctx, path)
+    candidates: tuple[SearchCandidate, ...] = (
+        SearchCandidate('Artist', 'Correct Title', 'Album', None, ''),
+    )
+    if scenario == 'multiple':
+        candidates += (
+            SearchCandidate('ARTIST', 'Alternate Title', 'Other album', None, ''),
+            SearchCandidate('Other Artist', 'Another Title', 'Album', None, ''),
+        )
+    fetch = Mock(
+        return_value=() if scenario == 'empty' else candidates,
+        side_effect=OSError('offline') if scenario == 'offline' else None,
+    )
+    monkeypatch.setattr(
+        deep_review, 'LookupBatch', lambda files: LookupBatch(files, fetch=fetch)
+    )
+
+    def ask(question: Question, _stop: Event) -> Answer:
+        assert repo.read_tags_uncached(path).tags == existing
+        if question.kind == 'batch_selection':
+            return Answer('')
+        if question.kind == 'manual_catalog_mode':
+            fetch.assert_not_called()
+            return Answer('s')
+        if question.kind == 'manual_catalog_review':
+            fetch.assert_not_called()
+            assert question.rows[0].description == 'Предположение: Artist — Typpo'
+            lookup = question.lookup
+            assert lookup is not None
+            assert lookup.start((0,))
+            deadline = monotonic() + 2
+            while lookup.pending and monotonic() < deadline:
+                lookup.poll()
+                sleep(0.005)
+            result = lookup.results[0]
+            if scenario in ('empty', 'offline'):
+                assert result.message == (
+                    'Совпадений нет'
+                    if scenario == 'empty'
+                    else 'Каталог недоступен или вернул ошибку'
+                )
+                assert not result.values
+                return Answer(('n',))
+            if scenario == 'multiple':
+                assert 'Other Artist — Another Title' in result.message
+                assert result.values == (
+                    ('Artist', 'Correct Title'),
+                    ('Artist', 'Alternate Title'),
+                )
+                return Answer(('c2',))
+            assert result.values == (('Artist', 'Correct Title'),)
+            return Answer(('c1',))
+        if question.kind == 'artist':
+            assert scenario in ('empty', 'offline')
+            return Answer('Manual Artist')
+        assert question.kind == 'manual_catalog_confirm'
+        assert ('Alternate Title' if scenario == 'multiple' else 'Correct Title') in (
+            question.message
+        )
+        return Answer('' if scenario == 'decline' else 'y')
+
+    with ExitStack() as stack:
+        if not dry_run:
+            ctx.recovery = RecoveryStore(tmp_path)
+            stack.enter_context(ctx.recovery.session())
+        [current] = stages.ManualInputStage().execute(
+            [path], ctx, repo, CleanupInteractor(ui, Event(), ask)
+        )
+
+    fetch.assert_called_once()
+    assert fetch.call_args.args[0] == SearchTerm('Typpo', 'Artist')
+    expected = {
+        'single': AudioTags('Artist', 'Correct Title'),
+        'multiple': AudioTags('Artist', 'Alternate Title'),
+        'decline': existing,
+        'empty': AudioTags('Manual Artist', 'Typpo'),
+        'offline': AudioTags('Manual Artist', 'Typpo'),
+    }[scenario]
+    assert repo.get_tags(current).tags == expected
+    if dry_run or scenario == 'decline':
+        assert path.read_bytes() == before
+    else:
+        assert not path.exists()
+        assert repo.read_tags_uncached(current).tags == expected
 
 
 def test_manual_input_skips_metadata_read_error(tmp_path: Path) -> None:
@@ -299,6 +527,242 @@ def test_mismatch_write_retains_artist_sanitized_in_filename(
     stage = stages.TagRenamingStage()
     assert stage.execute([source], ctx, repo, ui) == [source]
     assert repo.get_tags(source).complete_tags == AudioTags('AC/DC', 'Correct title')
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize('confirm', [False, True])
+def test_deep_reviews_disagreements_before_applying(
+    tmp_path: Path, confirm: bool
+) -> None:
+    ctx = SessionContext(dry_run=True, debug=False, deep=True)
+    repo, ui = MemoryRepository(), Interactor()
+    files = [
+        tmp_path / 'Actual - Song.mp3',
+        tmp_path / 'Example - Full title.mp3',
+        tmp_path / 'Credits - Other song.mp3',
+    ]
+    for path, tag in zip(
+        files,
+        [('Different', 'Song'), ('Example', 'Full'), ('Credits', 'New title')],
+        strict=True,
+    ):
+        path.write_bytes(b'synthetic')
+        repo.simulate_update_tags(path, *tag)
+        admit(ctx, path)
+
+    questions = []
+
+    def ask(question: Question, _stop: Event) -> Answer:
+        questions.append(question.kind)
+        assert ctx.present_paths(ctx.file_ids(files)) == files
+        if question.kind == 'mismatch_review':
+            assert [row.path for row in question.rows] == files
+            assert [action for action, _ in question.rows[1].actions] == ['e']
+            assert 'потеря окончания' in question.rows[1].description
+            return Answer(('t', 't', 't'))
+        assert question.default == 'n'
+        assert files[1].name not in question.message
+        assert 'Actual - Song.mp3' in question.message
+        assert 'Different - Song.mp3' in question.message
+        if confirm:
+            files[2].write_bytes(b'external change')
+        return Answer('y' if confirm else '')
+
+    result = stages.TagRenamingStage().execute(
+        files, ctx, repo, CleanupInteractor(ui, Event(), ask)
+    )
+    assert questions == ['mismatch_review', 'mismatch_review_confirm']
+    expected = [tmp_path / 'Different - Song.mp3', *files[1:]] if confirm else files
+    assert result == expected
+    assert all(path.exists() for path in files)
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize(
+    ('scenario', 'dry_run'),
+    [
+        ('artist', True),
+        ('title', True),
+        ('both', True),
+        ('decline', True),
+        ('external', True),
+        pytest.param('title', False, marks=windows),
+        pytest.param('ambiguous_id3', False, marks=windows),
+    ],
+)
+def test_deep_repairs_only_confirmed_truncated_field(
+    tmp_path: Path, scenario: str, dry_run: bool
+) -> None:
+    from mutagen.id3 import ID3, TALB, TIT2, TPE1
+
+    path = tmp_path / 'In Flames - Full Song.mp3'
+    original = AudioTags(
+        'In Flame' if scenario in ('artist', 'both') else 'In Flames',
+        'Full Song' if scenario == 'artist' else 'Full',
+    )
+    if dry_run:
+        write_mp3(path, artist=original.artist, title=original.title)
+    else:
+        synthetic_audio(path, artist=original.artist, title=original.title)
+        tags = ID3(path)
+        if scenario == 'title':
+            tags.add(TPE1(encoding=3, text=[original.artist, 'Additional artist']))
+        tags.add(TALB(encoding=3, text=['Fixture album']))
+        if scenario == 'ambiguous_id3':
+            tags.add(TIT2(encoding=3, text=[original.title, 'Additional title']))
+        tags.save(path)
+    before = path.read_bytes()
+    ctx = SessionContext(dry_run, False, deep=True, target_dir=tmp_path)
+    repo, ui = TagRepository(), Interactor()
+    admit(ctx, path)
+    physical_tags = repo.read_tags_uncached(path).tags
+    assert physical_tags is not None
+    questions = []
+
+    def ask(question: Question, _stop: Event) -> Answer:
+        questions.append(question.kind)
+        assert path.read_bytes() == before
+        if question.kind == 'mismatch_review':
+            [row] = question.rows
+            assert row.path == path
+            if scenario == 'ambiguous_id3':
+                assert all(action != 'e' for action, _ in row.actions)
+                return Answer(('n',))
+            assert 'потеря окончания' in row.description
+            if scenario == 'both':
+                assert not row.actions
+                return Answer(('n',))
+            [(action, label)] = row.actions
+            assert action == 'e'
+            field = (
+                "artist: 'In Flame' → 'In Flames'"
+                if scenario == 'artist'
+                else ("title: 'Full' → 'Full Song'")
+            )
+            assert field in label
+            return Answer((action,))
+        assert question.kind == 'truncated_tag_confirm'
+        assert question.paths == (path,) and question.default == 'n'
+        if scenario == 'external':
+            write_mp3(path, artist=original.artist, title='External edit')
+        return Answer('' if scenario == 'decline' else 'y')
+
+    stage = stages.TagRenamingStage()
+    with ExitStack() as stack:
+        if not dry_run:
+            ctx.recovery = RecoveryStore(tmp_path)
+            stack.enter_context(ctx.recovery.session())
+        assert stage.execute(
+            [path], ctx, repo, CleanupInteractor(ui, Event(), ask)
+        ) == [path]
+        assert questions == (
+            ['mismatch_review']
+            if scenario in ('both', 'ambiguous_id3')
+            else ['mismatch_review', 'truncated_tag_confirm']
+        )
+        if scenario in ('artist', 'title'):
+            expected_artist = (
+                'In Flames' if scenario == 'artist' else physical_tags.artist
+            )
+            assert repo.get_tags(path).tags == AudioTags(expected_artist, 'Full Song')
+            after = path.read_bytes()
+
+            def skip(question: Question, _stop: Event) -> Answer:
+                assert question.kind == 'mismatch_review'
+                assert all(
+                    action != 'e' for row in question.rows for action, _ in row.actions
+                )
+                return Answer(('n',))
+
+            assert stage.execute(
+                [path], ctx, repo, CleanupInteractor(ui, Event(), skip)
+            ) == [path]
+            assert path.read_bytes() == after
+        elif scenario == 'external':
+            assert repo.read_tags_uncached(path).tags == AudioTags(
+                original.artist, 'External edit'
+            )
+        else:
+            assert repo.get_tags(path).tags == physical_tags
+
+    assert list(tmp_path.glob('*.mp3')) == [path]
+    if scenario != 'external' and (dry_run or scenario == 'ambiguous_id3'):
+        assert path.read_bytes() == before
+    elif scenario == 'title':
+        tags = ID3(path)
+        assert tags['TPE1'].text == ['In Flames', 'Additional artist']
+        assert tags['TIT2'].text == ['Full Song']
+        assert tags['TALB'].text == ['Fixture album']
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+@pytest.mark.parametrize(
+    ('dry_run', 'confirm'),
+    [(True, False), (True, True), pytest.param(False, True, marks=windows)],
+)
+def test_deep_catalog_fill_requires_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool, confirm: bool
+) -> None:
+    from time import monotonic, sleep
+
+    import deep_review
+    from audio_verification import audio_signature, find_ffprobe
+    from catalog_lookup import LookupBatch, SearchTerm
+
+    path = tmp_path / '01 - Fixture Song.mp3'
+    ctx = SessionContext(dry_run=dry_run, debug=False, deep=True, target_dir=tmp_path)
+    if dry_run:
+        path.write_bytes(b'synthetic')
+        repo: TagRepository = MemoryRepository()
+        repo.simulate_update_tags(path, 'Artist', '')
+    else:
+        synthetic_audio(path, artist='Artist', title='')
+        repo = TagRepository()
+    before_bytes = path.read_bytes()
+    signature = None if dry_run else audio_signature(find_ffprobe(), path)
+    ui = Interactor()
+    admit(ctx, path)
+    fetch = Mock(
+        return_value=(
+            SearchCandidate('Artist', 'Fixture Song', 'Fixture album', None, ''),
+        )
+    )
+    monkeypatch.setattr(
+        deep_review, 'LookupBatch', lambda files: LookupBatch(files, fetch=fetch)
+    )
+
+    def ask(question: Question, _stop: Event) -> Answer:
+        assert repo.get_tags(path).tags == AudioTags('Artist', '')
+        if question.kind == 'mismatch_review':
+            fetch.assert_not_called()
+            assert question.lookup is not None
+            assert question.lookup.start((0,))
+            deadline = monotonic() + 2
+            while question.lookup.pending and monotonic() < deadline:
+                question.lookup.poll()
+                sleep(0.005)
+            assert question.lookup.results[0].values == (('Artist', 'Fixture Song'),)
+            return Answer(('c1',))
+        assert question.kind == 'mismatch_review_confirm'
+        return Answer('y' if confirm else 'n')
+
+    stage = stages.TagRenamingStage()
+    with ExitStack() as stack:
+        if not dry_run:
+            ctx.recovery = RecoveryStore(tmp_path)
+            stack.enter_context(ctx.recovery.session())
+        assert stage.execute(
+            [path], ctx, repo, CleanupInteractor(ui, Event(), ask)
+        ) == [path]
+    assert fetch.call_args.args[0] == SearchTerm('Fixture Song', 'Artist')
+    assert repo.get_tags(path).tags == AudioTags(
+        'Artist', 'Fixture Song' if confirm else ''
+    )
+    if dry_run:
+        assert path.read_bytes() == before_bytes
+    else:
+        assert path.read_bytes() != before_bytes
+        assert audio_signature(find_ffprobe(), path) == signature
 
 
 @pytest.mark.usefixtures('model_platform_guard')
@@ -683,7 +1147,7 @@ def test_missing_file_uses_model_path_and_disappeared_file_stays_out(
         current
     ]
     assert ctx.missing_files == [current]
-    monkeypatch.setattr(ui, 'prompt', Mock(side_effect=['', 'Artist']))
+    monkeypatch.setattr(ui, 'prompt', Mock(side_effect=['', 'Artist', 'Track Name']))
     assert stages.ManualInputStage().execute(
         [original, current, gone], ctx, repo, ui
     ) == [final]

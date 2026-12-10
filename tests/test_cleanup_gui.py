@@ -14,14 +14,185 @@ if os.name != 'nt':
 from PySide6.QtCore import QTimer  # type: ignore[import-not-found]  # noqa: E402
 
 import cleanup_gui as gui  # noqa: E402
-from cleanup_interaction import StageEvent  # noqa: E402
+import deep_review  # noqa: E402
+from catalog_lookup import LookupBatch, LookupFile, SearchCandidate, SearchTerm  # noqa: E402
+from cleanup_interaction import Answer, Question, ReviewRow, StageEvent  # noqa: E402
 from report_events import Operation  # noqa: E402
+from tests.test_pipeline_utils import Interactor  # noqa: E402
 from tests.test_tag_repository import write_mp3  # noqa: E402
 
 
-@pytest.mark.parametrize('outcome', ['conflict', 'cancelled', 'failed'])
+def test_review_dialog_defaults_to_skip_and_can_undo_selection() -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    rows = (
+        ReviewRow(Path('First.mp3'), 'Old title', (('t', 'New filename'),)),
+        ReviewRow(Path('Second.mp3'), 'Protected', ()),
+    )
+    question = Question('mismatch_review', 'Review', '', (), (), 'review', rows)
+    dialog = gui.PreviewDialog(question, window, dry_run=True)
+    first, second = dialog.review_actions
+    assert dialog.answer().value == ('n', 'n')
+    assert second.count() == 1
+    first.setCurrentIndex(1)
+    assert dialog.answer().value == ('t', 'n')
+    first.setCurrentIndex(0)
+    assert dialog.answer().value == ('n', 'n')
+    dialog.deleteLater()
+    window.deleteLater()
+    app.processEvents()
+
+
+def test_safe_cleanup_runs_without_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    dry_runs: list[bool] = []
+
+    def record_run(*, dry_run: bool) -> None:
+        dry_runs.append(dry_run)
+
+    monkeypatch.setattr(window, 'start_run', record_run)
+    assert window.safe.isChecked() and not window.dry_run
+    assert not window.apply.isEnabled() and not window.preview.isEnabled()
+    window.directory.setText(str(tmp_path))
+    window.apply.click()
+    window.preview.click()
+    assert dry_runs == [False, True]
+    window.deleteLater()
+    app.processEvents()
+
+
+def test_review_can_search_selected_rows_and_keep_skip_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    paths = (tmp_path / 'One.mp3', tmp_path / 'Two.mp3')
+    search_term = SearchTerm('Fixture track', 'Artist')
+    calls = []
+
+    def fetch(term: SearchTerm, _stop: Event) -> tuple[SearchCandidate, ...]:
+        calls.append(term)
+        return (SearchCandidate('Artist', 'Fixture track', 'Album', 180000, ''),)
+
+    lookup = LookupBatch(
+        {
+            index: LookupFile(search_term, path, 'Artist', '', True)
+            for index, path in enumerate(paths)
+        },
+        fetch=fetch,
+    )
+    rows = tuple(ReviewRow(path, 'Missing title', ()) for path in paths)
+    question = Question('mismatch_review', 'Review', '', (), (), 'review', rows, lookup)
+    dialog = gui.PreviewDialog(question, window, dry_run=True)
+    dialog.show()
+    monkeypatch.setattr(
+        gui.QMessageBox, 'question', lambda *_: gui.QMessageBox.StandardButton.Yes
+    )
+    controls = {
+        button.text(): button for button in dialog.findChildren(gui.QPushButton)
+    }
+    assert not calls
+    controls['Отметить доступные'].click()
+    controls['Найти данные для выбранных'].click()
+    deadline = monotonic() + 2
+    while dialog.review_actions[1].count() < 2 and monotonic() < deadline:
+        app.processEvents()
+        sleep(0.005)
+    assert calls == [search_term]
+    assert dialog.answer().value == ('n', 'n')
+    dialog.review_actions[0].setCurrentIndex(1)
+    assert dialog.answer().value == ('c1', 'n')
+    dialog.reject()
+    dialog.deleteLater()
+    window.deleteLater()
+    app.processEvents()
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_deep_gui_opens_review_only_for_unresolved_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mixed: bool,
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    collection = tmp_path / 'collection'
+    collection.mkdir()
+    local = write_mp3(collection / 'Artist - Local title.mp3', artist='artist')
+    expected: set[Path] = set()
+    if mixed:
+        expected = {
+            write_mp3(
+                collection / 'Filename Artist - Song.mp3',
+                artist='Tag Artist',
+                title='Song',
+            ),
+            write_mp3(
+                collection / 'Filename Artist - Partial title.mp3', artist='Tag Artist'
+            ),
+            write_mp3(
+                collection / 'Fixture - Full title.mp3', artist='Fixture', title='Full'
+            ),
+            write_mp3(collection / 'Track 7.mp3', artist='Fixture'),
+        }
+    calls: list[SearchTerm] = []
+
+    def fetch(term: SearchTerm, _stop: Event) -> tuple[SearchCandidate, ...]:
+        calls.append(term)
+        return ()
+
+    monkeypatch.setattr(
+        deep_review, 'LookupBatch', lambda files: LookupBatch(files, fetch=fetch)
+    )
+    reviewed: set[Path] = set()
+
+    def ask(question: Question, _stop: Event) -> Answer:
+        if question.kind == 'mismatch_review':
+            reviewed.update(row.path for row in question.rows)
+            assert question.lookup is not None
+            unavailable = next(
+                i for i, row in enumerate(question.rows) if row.path.stem == 'Track 7'
+            )
+            assert unavailable not in question.lookup.files
+            assert 'Поиск iTunes пропущен' in question.rows[unavailable].description
+            dialog = gui.PreviewDialog(question, window, dry_run=True)
+            table = dialog.findChild(gui.QTableWidget)
+            assert table is not None and table.item(unavailable, 3) is None
+            assert all(action.currentData() == 'n' for action in dialog.review_actions)
+            dialog.deleteLater()
+            return dialog.answer()
+        return (
+            Answer(()) if question.input_kind == 'exclude' else Answer(question.default)
+        )
+
+    result = gui.run_cleanup(
+        collection,
+        mode='deep',
+        dry_run=True,
+        interactor=Interactor(),
+        report_directory=tmp_path / 'logs',
+        ask=ask,
+    )
+    assert result.status == 'completed'
+    assert result.report_path is not None
+    report = result.report_path.read_text(encoding='utf-8')
+    assert ('потеря окончания названия' in report) == mixed
+    assert reviewed == expected and not calls
+    assert local.exists()
+    window.deleteLater()
+    app.processEvents()
+
+
+@pytest.mark.parametrize(
+    ('outcome', 'preview_first'),
+    [('conflict', False), ('conflict', True), ('cancelled', True), ('failed', True)],
+)
 def test_real_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, preview_first: bool
 ) -> None:
     app = gui.QApplication.instance() or gui.QApplication([])
     window = gui.PreviewWindow()
@@ -61,11 +232,15 @@ def test_real_run(
             sleep(0.005)
         assert not window.running
 
-    window.start_preview()
-    wait_for_finish()
-    assert window.heading.text() == 'Предпросмотр завершён'
-    assert questions and set(questions) == {'Решение для предпросмотра'}
-    assert all(path.read_bytes() == data for path, data in original_bytes.items())
+    if preview_first:
+        window.start_preview()
+        wait_for_finish()
+        assert window.heading.text() == 'Предпросмотр завершён'
+        assert questions and set(questions) == {'Решение для предпросмотра'}
+        assert all(path.read_bytes() == data for path, data in original_bytes.items())
+    else:
+        assert window.report_path is None
+    assert window.apply.isEnabled()
     window.apply.click()
     assert not window.running
     assert len(confirmations) == 1
