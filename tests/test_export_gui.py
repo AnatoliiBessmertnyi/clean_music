@@ -83,6 +83,12 @@ def test_export_window(
             app.processEvents()
             if stop and published.is_set() and not resume.is_set():
                 page.stop.click()
+                message = page.message.text()
+                assert page.heading.text() == 'Экспорт останавливается'
+                assert 'Запрос принят' in message
+                assert 'Уже опубликованные копии сохранятся' in message
+                page.progress_received.emit('Запоздалый этап экспорта')
+                assert page.message.text() == message
                 resume.set()
             sleep(0.005)
         assert not page.running and window.tabs.isTabEnabled(0)
@@ -127,6 +133,7 @@ def test_export_window(
                 assert row['reason'].splitlines()[0] in details
         if stop:
             assert page.heading.text() == 'Экспорт остановлен'
+            assert page.message.text() == 'Опубликованные копии сохранены.'
             assert len(copies) == 1
         else:
             assert page.heading.text() == 'Экспорт завершён с отказами'

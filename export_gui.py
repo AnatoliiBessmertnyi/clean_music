@@ -212,7 +212,7 @@ class ExportPage(QWidget):
 
     @Slot(str)
     def show_progress(self, progress: str) -> None:
-        if not self.cancellation.is_set():
+        if self.running and not self.cancellation.is_set():
             self.message.setText(progress)
 
     @Slot()
@@ -221,7 +221,10 @@ class ExportPage(QWidget):
             self.cancellation.set()
             self.stop.setEnabled(False)
             self.heading.setText('Экспорт останавливается')
-            self.message.setText('Ожидание безопасной остановки…')
+            self.message.setText(
+                'Запрос принят. Ожидаем безопасной остановки. '
+                'Уже опубликованные копии сохранятся.'
+            )
 
     @Slot(str, str, object)
     def finish_run(self, status: str, message: str, report_path: Path | None) -> None:
