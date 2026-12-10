@@ -368,6 +368,8 @@ def test_final_deep_catalog_fill(
     import deep_review
     from catalog_lookup import LookupBatch, SearchTerm
 
+    if os.name != 'nt':
+        monkeypatch.setattr(stages, 'modification_allowed', Mock(return_value=True))
     path = tmp_path / 'Artist - Typpo.mp3'
     existing = AudioTags('Artist', '') if scenario == 'multiple' else AudioTags('', '')
     if dry_run:
