@@ -143,6 +143,23 @@ def test_export_window(
                 occupied: 'skipped',
                 broken: 'error',
             }
+            summary = page.summary.text()
+            ready = next(i for i, row in enumerate(entries) if row['path'] == normal)
+            page.table.setCurrentItem(page.table.topLevelItem(ready))
+            page.attention_only.click()
+            visible = [
+                page.table.topLevelItem(i).text(0)
+                for i in range(len(entries))
+                if not page.table.topLevelItem(i).isHidden()
+            ]
+            assert set(visible) == {occupied, broken}
+            assert page.table.currentItem().text(0) == visible[0]
+            assert visible[0] in page.details.toPlainText()
+            assert page.summary.text() == summary
+            page.attention_only.click()
+            assert not any(
+                page.table.topLevelItem(i).isHidden() for i in range(len(entries))
+            )
         assert f'Готово: {len(copies)}' in page.summary.text()
         assert {path.name for path in destination.iterdir()} == {
             *copies,

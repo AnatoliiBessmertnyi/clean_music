@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -13,6 +14,7 @@ if os.name != 'nt':
 
 from mutagen.id3 import ID3  # noqa: E402
 from PySide6.QtCore import QTimer  # type: ignore[import-not-found]  # noqa: E402
+from PySide6.QtTest import QTest  # type: ignore[import-not-found]  # noqa: E402
 
 import cleanup_gui as gui  # noqa: E402
 import deep_review  # noqa: E402
@@ -95,6 +97,67 @@ def test_safe_cleanup_runs_without_preview(
     window.preview.click()
     assert dry_runs == [False, True]
     window.deleteLater()
+    app.processEvents()
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_cleanup_result_filter_keeps_summary_and_visible_details(dry_run: bool) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    window.resize(window.minimumSize())
+    window.show()
+    window.dry_run = dry_run
+    rows: list[gui.ResultRow]
+    if dry_run:
+        ready = gui.PreviewRow(
+            Path('ready.mp3'),
+            'ready.mp3',
+            None,
+            None,
+            None,
+            None,
+            True,
+            False,
+            False,
+            (),
+        )
+        rows = [
+            ready,
+            replace(
+                ready,
+                path=Path('conflict.mp3'),
+                conflict=True,
+                notes=('Файл уже существует',),
+            ),
+            replace(ready, path=Path('skipped.mp3'), proposed=False, skipped=True),
+        ]
+    else:
+        rows = [
+            Operation('rename', 'ready.mp3', 'успех', ''),
+            Operation('rename', 'conflict.mp3', 'конфликт', 'Файл уже существует'),
+            Operation('scan', 'skipped.mp3', 'пропуск', 'Пропущенный файл'),
+        ]
+    window.finish_run(None, rows, '')
+    summary = window.summary.text()
+    assert not window.attention_only.icon().isNull()
+    assert 'ready.mp3' in window.details.toPlainText()
+
+    window.attention_only.setFocus()
+    QTest.keyClick(window.attention_only, gui.Qt.Key.Key_Space)
+    assert window.attention_only.isChecked()
+    assert window.table.isRowHidden(0)
+    assert not any(window.table.isRowHidden(row) for row in (1, 2))
+    assert 'Файл уже существует' in window.details.toPlainText()
+    assert window.summary.text() == summary
+
+    QTest.keyClick(window.attention_only, gui.Qt.Key.Key_Space)
+    assert not any(window.table.isRowHidden(row) for row in range(3))
+    window.finish_run(None, rows[:1], '')
+    window.attention_only.click()
+    assert window.table.isRowHidden(0)
+    assert not window.details.toPlainText()
+    assert window.details.placeholderText() == 'Нет результатов, требующих внимания'
+    window.close()
     app.processEvents()
 
 
