@@ -55,6 +55,9 @@ def test_safe_cleanup_runs_without_preview(
 
     monkeypatch.setattr(window, 'start_run', record_run)
     assert window.safe.isChecked() and not window.dry_run
+    assert 'Точные копии сохраняются' in window.mode_description.text()
+    assert window.preview.text() == 'Предпросмотр'
+    assert window.apply.text() == 'Запустить очистку…'
     assert not window.apply.isEnabled() and not window.preview.isEnabled()
     window.directory.setText(str(tmp_path))
     window.apply.click()
@@ -210,7 +213,7 @@ def test_real_run(
     answers = iter(
         [gui.QMessageBox.StandardButton.Cancel, gui.QMessageBox.StandardButton.Yes]
     )
-    confirmations: list[str] = []
+    confirmations: list[tuple[str, str, str, str, bool]] = []
     timer = QTimer()
 
     def accept_question() -> None:
@@ -219,7 +222,17 @@ def test_real_run(
             questions.append(dialog.windowTitle())
             dialog.accept()
         elif isinstance(dialog, gui.QMessageBox):
-            confirmations.append(dialog.windowTitle())
+            launch = dialog.button(gui.QMessageBox.StandardButton.Yes)
+            cancel = dialog.button(gui.QMessageBox.StandardButton.Cancel)
+            confirmations.append(
+                (
+                    dialog.windowTitle(),
+                    dialog.text(),
+                    launch.text(),
+                    cancel.text(),
+                    dialog.defaultButton() == cancel,
+                )
+            )
             dialog.button(next(answers)).click()
 
     timer.timeout.connect(accept_question)
@@ -244,6 +257,15 @@ def test_real_run(
     window.apply.click()
     assert not window.running
     assert len(confirmations) == 1
+    assert 'удалить подтверждённые точные копии' in window.mode_description.text()
+    title, message, launch_label, cancel_label, cancel_default = confirmations[0]
+    assert title == 'Подтверждение Deep'
+    assert str(collection) in message and 'удалить' in message
+    assert (launch_label, cancel_label, cancel_default) == (
+        'Запустить Deep',
+        'Отмена',
+        True,
+    )
     assert all(path.read_bytes() == data for path, data in original_bytes.items())
 
     late_conflicts: dict[Path, Path] = {}
@@ -292,7 +314,7 @@ def test_real_run(
     timer.timeout.connect(stop_after_rename)
     try:
         window.apply.click()
-        assert confirmations == ['Подтверждение Deep'] * 2
+        assert confirmations == [confirmations[0]] * 2
         assert (
             window.running
             and not window.apply.isEnabled()

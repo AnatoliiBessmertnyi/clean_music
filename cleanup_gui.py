@@ -490,13 +490,31 @@ class PreviewWindow(QMainWindow):
             self.modes.addButton(button)
             controls.addWidget(button)
         self.safe.setChecked(True)
-        self.preview = QPushButton(gui_icon('preview'), 'Предпросмотр (dry-run)')
+        self.mode_description = QLabel()
+        self.mode_description.setWordWrap(True)
+        self.safe.toggled.connect(self.describe_mode)
+        self.describe_mode(self.safe.isChecked())
+        self.directory.textChanged.connect(self.update_apply)
+        layout.addWidget(self.controls)
+        layout.addWidget(self.mode_description)
+
+        actions = QHBoxLayout()
+        preview_description = QLabel(
+            'Предпросмотр покажет возможные изменения и сохранит отчёт '
+            'без записи в коллекцию.'
+        )
+        preview_description.setWordWrap(True)
+        actions.addWidget(preview_description, 1)
+        self.preview = QPushButton(gui_icon('preview'), 'Предпросмотр')
         self.preview.setObjectName('preview')
         self.preview.setEnabled(False)
         self.preview.clicked.connect(self.start_preview)
-        controls.addWidget(self.preview)
-        self.directory.textChanged.connect(self.update_apply)
-        layout.addWidget(self.controls)
+        actions.addWidget(self.preview)
+        self.apply = QPushButton(gui_icon('clean'), 'Запустить очистку…')
+        self.apply.setEnabled(False)
+        self.apply.clicked.connect(self.start_apply)
+        actions.addWidget(self.apply)
+        layout.addLayout(actions)
 
         self.heading = QLabel('Очистка коллекции')
         self.heading.setObjectName('heading')
@@ -556,10 +574,6 @@ class PreviewWindow(QMainWindow):
         self.save_report.setEnabled(False)
         self.save_report.clicked.connect(self.copy_report)
         footer.addWidget(self.save_report)
-        self.apply = QPushButton(gui_icon('clean'), 'Очистить…')
-        self.apply.setEnabled(False)
-        self.apply.clicked.connect(self.start_apply)
-        footer.addWidget(self.apply)
         self.stop = QPushButton(gui_icon('stop'), 'Остановить')
         self.stop.setEnabled(False)
         self.stop.clicked.connect(self.cancel_run)
@@ -593,6 +607,15 @@ class PreviewWindow(QMainWindow):
         mode: Mode = 'safe' if self.safe.isChecked() else 'deep'
         return self.directory.text(), mode
 
+    @Slot(bool)
+    def describe_mode(self, safe: bool) -> None:
+        self.mode_description.setText(
+            'Safe может исправить имена файлов и теги. Точные копии сохраняются.'
+            if safe
+            else 'Deep может исправить имена файлов и теги, разобрать спорные '
+            'случаи и удалить подтверждённые точные копии.'
+        )
+
     @Slot()
     def update_apply(self) -> None:
         available = (
@@ -608,20 +631,30 @@ class PreviewWindow(QMainWindow):
         if not self.apply.isEnabled():
             return
         directory, mode = self.selection()
-        if (
-            mode == 'deep'
-            and QMessageBox.warning(
-                self,
-                'Подтверждение Deep',
-                f'Запустить Deep в папке «{directory}»? Этот запуск может изменить файлы '
-                'и удалить точные копии.',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel,
-            )
-            != QMessageBox.StandardButton.Yes
-        ):
+        if mode == 'deep' and not self.confirm_deep(directory):
             return
         self.start_run(dry_run=False)
+
+    def confirm_deep(self, directory: str) -> bool:
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle('Подтверждение Deep')
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(
+            f'Папка коллекции: {directory}\n\n'
+            'Deep может переименовать файлы, записать теги и удалить '
+            'подтверждённые точные копии.'
+        )
+        dialog.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
+        )
+        dialog.button(QMessageBox.StandardButton.Yes).setText('Запустить Deep')
+        dialog.button(QMessageBox.StandardButton.Cancel).setText('Отмена')
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.setEscapeButton(QMessageBox.StandardButton.Cancel)
+        confirmed = bool(dialog.exec() == QMessageBox.StandardButton.Yes)
+        dialog.deleteLater()
+        return confirmed
 
     def start_run(self, *, dry_run: bool) -> None:
         directory, mode = self.selection()
