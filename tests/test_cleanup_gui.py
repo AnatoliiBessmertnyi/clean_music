@@ -340,6 +340,15 @@ def test_real_run(
     window.modes.buttons()[1].click()
     window.show()
     questions: list[str] = []
+    waiting_messages: list[str] = []
+    resumed_stages: list[str] = []
+    answer = gui.PreviewDialog.answer
+
+    def observe_answer(dialog: gui.PreviewDialog) -> Answer:
+        resumed_stages.append(window.stage.text())
+        return answer(dialog)
+
+    monkeypatch.setattr(gui.PreviewDialog, 'answer', observe_answer)
     answers = iter(
         [gui.QMessageBox.StandardButton.Cancel, gui.QMessageBox.StandardButton.Yes]
     )
@@ -350,6 +359,7 @@ def test_real_run(
         dialog = gui.QApplication.activeModalWidget()
         if isinstance(dialog, gui.PreviewDialog):
             questions.append(dialog.windowTitle())
+            waiting_messages.append(window.stage.text())
             dialog.accept()
         elif isinstance(dialog, gui.QMessageBox):
             launch = dialog.button(gui.QMessageBox.StandardButton.Yes)
@@ -380,6 +390,8 @@ def test_real_run(
         wait_for_finish()
         assert window.heading.text() == 'Предпросмотр завершён'
         assert questions and set(questions) == {'Решение для предпросмотра'}
+        assert waiting_messages == ['Ожидаем вашего решения в открытом диалоге…']
+        assert 'Ожидаем' not in window.stage.text()
         assert all(path.read_bytes() == data for path, data in original_bytes.items())
     else:
         assert window.report_path is None
@@ -435,11 +447,29 @@ def test_real_run(
 
     monkeypatch.setattr(gui.PreviewWorker, 'observe', observe_operation)
 
+    stopping_status: list[tuple[str, str, str]] = []
+
     def stop_after_rename() -> None:
         if renamed.is_set() and not resume.is_set():
             window.stop.click()
-            assert window.heading.text() == 'Останавливается'
-            resume.set()
+            try:
+                status = window.stage.text()
+                phases = window.phases.text()
+                window.progress_received.emit(
+                    StageEvent('verification', 'started', 'verification', None, None)
+                )
+                stopping_status.extend(
+                    [
+                        ('Останавливается', status, phases),
+                        (
+                            window.heading.text(),
+                            window.stage.text(),
+                            window.phases.text(),
+                        ),
+                    ]
+                )
+            finally:
+                resume.set()
 
     timer.timeout.connect(stop_after_rename)
     try:
@@ -452,6 +482,15 @@ def test_real_run(
         )
         wait_for_finish()
         assert 'Решение для очистки' in questions
+        assert set(waiting_messages) == {'Ожидаем вашего решения в открытом диалоге…'}
+        assert resumed_stages and all(
+            stage.startswith('Этап ') for stage in resumed_stages
+        )
+        assert 'Ожидаем' not in window.stage.text()
+        if outcome == 'cancelled':
+            before, after = stopping_status
+            assert before == after
+            assert before[1] == 'Запрос принят. Ожидаем безопасной остановки…'
         assert (
             window.heading.text()
             == {

@@ -64,7 +64,7 @@ PHASES = {
     'directory_check': 'Проверка папки',
     'scan': 'Сканирование',
     'processing': 'Обработка',
-    'verification': 'Сверка',
+    'verification': 'Итоговая сверка',
 }
 OPERATION_NAMES = {
     'rename': 'Переименование',
@@ -562,6 +562,8 @@ class PreviewWindow(QMainWindow):
         self.summary.setWordWrap(True)
         self.phases = QLabel()
         self.phases.setObjectName('phases')
+        self.phases.setTextFormat(Qt.TextFormat.RichText)
+        self.phases.setWordWrap(True)
         self.stage = QLabel()
         self.stage.setWordWrap(True)
         for section_widgets in (
@@ -728,7 +730,7 @@ class PreviewWindow(QMainWindow):
     def show_phase(self, active: str) -> None:
         phases = (*PHASES.values(), 'Предпросмотр' if self.dry_run else 'Итог')
         self.phases.setText(
-            ' &nbsp; → &nbsp; '.join(
+            ' → '.join(
                 f'<span style="color: #ffc455">● {phase}</span>'
                 if phase == active
                 else phase
@@ -738,10 +740,12 @@ class PreviewWindow(QMainWindow):
 
     @Slot(object)
     def show_progress(self, event: StageEvent) -> None:
+        if not self.running:
+            return
         if event.state == 'completed' and event.index and event.total:
             self.completed_stages = event.index
             self.total_stages = event.total
-        if event.state != 'started':
+        if event.state != 'started' or self.cancellation.is_set():
             return
         self.show_phase(PHASES.get(event.phase, event.phase))
         self.stage.setText(
@@ -750,13 +754,17 @@ class PreviewWindow(QMainWindow):
 
     @Slot(object, object)
     def show_question(self, question: Question, replies: Queue[Answer | None]) -> None:
-        if self.cancellation.is_set():
+        if not self.running or self.cancellation.is_set():
             replies.put_nowait(None)
             return
         dialog = PreviewDialog(question, self, dry_run=self.dry_run)
+        stage = self.stage.text()
+        self.stage.setText('Ожидаем вашего решения в открытом диалоге…')
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         if not accepted:
             self.cancel_run()
+        elif self.running and not self.cancellation.is_set():
+            self.stage.setText(stage)
         replies.put_nowait(dialog.answer() if accepted else None)
         dialog.deleteLater()
 
@@ -767,7 +775,7 @@ class PreviewWindow(QMainWindow):
         self.cancellation.set()
         self.stop.setEnabled(False)
         self.heading.setText('Останавливается')
-        self.message.setText('Ожидание безопасной остановки и итоговой сверки…')
+        self.stage.setText('Запрос принят. Ожидаем безопасной остановки…')
 
     @Slot(object, object, str)
     def finish_run(
