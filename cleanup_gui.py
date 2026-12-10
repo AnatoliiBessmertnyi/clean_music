@@ -199,15 +199,10 @@ class PreviewDialog(QDialog):
         )
         self.resize(640, 380)
         layout = QVBoxLayout(self)
-        if question.kind == 'mismatch_review_confirm':
-            summary = QPlainTextEdit(question.message.strip())
-            summary.setReadOnly(True)
-            layout.addWidget(summary)
-        else:
-            message = QLabel(question.message.strip())
-            message.setTextFormat(Qt.TextFormat.PlainText)
-            message.setWordWrap(True)
-            layout.addWidget(message)
+        message = QLabel(question.message.strip())
+        message.setTextFormat(Qt.TextFormat.PlainText)
+        message.setWordWrap(True)
+        layout.addWidget(message)
         if question.paths:
             paths = QPlainTextEdit('\n'.join(path.name for path in question.paths))
             paths.setReadOnly(True)
@@ -216,8 +211,14 @@ class PreviewDialog(QDialog):
         self.options = QListWidget()
         self.entry = QLineEdit(question.default)
         self.review_actions: list[QComboBox] = []
+        buttons = QDialogButtonBox()
+        proceed = buttons.addButton(
+            'Продолжить', QDialogButtonBox.ButtonRole.AcceptRole
+        )
+        stop = buttons.addButton('Остановить', QDialogButtonBox.ButtonRole.RejectRole)
         if question.input_kind == 'review':
-            self._show_review(layout)
+            stop.setIcon(gui_icon('stop'))
+            self._show_review(layout, proceed, dry_run=dry_run)
         elif question.input_kind == 'text':
             layout.addWidget(self.entry)
             self.entry.setFocus()
@@ -235,14 +236,13 @@ class PreviewDialog(QDialog):
                 self.options.setCurrentRow(0)
             layout.addWidget(self.options)
             self.options.setFocus()
-        buttons = QDialogButtonBox()
-        buttons.addButton('Продолжить', QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton('Остановить', QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-    def _show_review(self, layout: QVBoxLayout) -> None:
+    def _show_review(
+        self, layout: QVBoxLayout, proceed: QPushButton, *, dry_run: bool
+    ) -> None:
         self.resize(960, 520)
         lookup = self.question.lookup
         columns = ['Файл', 'Теги и ограничения', 'Действие']
@@ -251,12 +251,13 @@ class PreviewDialog(QDialog):
         table = QTableWidget(len(self.question.rows), len(columns))
         table.setHorizontalHeaderLabels(columns)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().hide()
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         search_cells: dict[int, QTableWidgetItem] = {}
         for index, row in enumerate(self.question.rows):
             for column, value in enumerate((row.path.name, row.description)):
                 cell = QTableWidgetItem(value)
-                cell.setToolTip(value)
+                cell.setToolTip(str(row.path) if column == 0 else value)
                 table.setItem(index, column, cell)
             action = QComboBox()
             action.addItem('Пропустить', 'n')
@@ -274,6 +275,41 @@ class PreviewDialog(QDialog):
                 search_cells[index] = check
         table.resizeRowsToContents()
         layout.addWidget(table)
+        layout.addWidget(QLabel('Выбранные правки'))
+        summary = QPlainTextEdit()
+        summary.setReadOnly(True)
+        summary.setPlaceholderText('Все строки пропускаются.')
+        layout.addWidget(summary)
+
+        def update_selection() -> None:
+            changes = [
+                f'{row.path}\n{action.currentText()}'
+                for row, action in zip(
+                    self.question.rows, self.review_actions, strict=True
+                )
+                if action.currentData() != 'n'
+            ]
+            summary.setPlainText('\n\n'.join(changes))
+            if self.question.kind != 'mismatch_review':
+                proceed.setIcon(gui_icon('skip'))
+            elif changes:
+                proceed.setText(
+                    f'Учесть в прогнозе ({len(changes)})'
+                    if dry_run
+                    else f'Применить {len(changes)} правок'
+                )
+                proceed.setIcon(gui_icon('preview-light' if dry_run else 'success'))
+            else:
+                proceed.setText(
+                    'Продолжить прогноз без правок'
+                    if dry_run
+                    else 'Продолжить без правок'
+                )
+                proceed.setIcon(gui_icon('skip'))
+
+        for action in self.review_actions:
+            action.currentIndexChanged.connect(update_selection)
+        update_selection()
         if lookup is None:
             return
 
@@ -282,7 +318,7 @@ class PreviewDialog(QDialog):
         details.setPlaceholderText('Выберите строку, чтобы увидеть найденные записи.')
         layout.addWidget(details)
         controls = QHBoxLayout()
-        select_all = QPushButton('Отметить доступные')
+        select_all = QPushButton(gui_icon('select-all'), 'Отметить доступные')
         search = QPushButton(gui_icon('search'), 'Найти данные для выбранных')
         stop = QPushButton(gui_icon('stop'), 'Остановить поиск')
         stop.setEnabled(False)
@@ -339,9 +375,13 @@ class PreviewDialog(QDialog):
                     cell.setToolTip(result.message)
                     cell.setCheckState(Qt.CheckState.Unchecked)
                     action = self.review_actions[index]
-                    for number, (artist, title) in enumerate(result.values, 1):
-                        action.addItem(
-                            f'Заполнить пустые теги: {artist} — {title}', f'c{number}'
+                    row = self.question.rows[index]
+                    for identifier, label in row.with_lookup(lookup, index).actions[
+                        len(row.actions) :
+                    ]:
+                        action.addItem(label, identifier)
+                        action.setItemData(
+                            action.count() - 1, label, Qt.ItemDataRole.ToolTipRole
                         )
                 else:
                     cell.setText('Поиск остановлен')

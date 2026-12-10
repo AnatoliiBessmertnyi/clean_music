@@ -11,6 +11,7 @@ import pytest
 if os.name != 'nt':
     pytest.skip('требуется Windows/NTFS и PySide6', allow_module_level=True)
 
+from mutagen.id3 import ID3  # noqa: E402
 from PySide6.QtCore import QTimer  # type: ignore[import-not-found]  # noqa: E402
 
 import cleanup_gui as gui  # noqa: E402
@@ -19,24 +20,54 @@ from catalog_lookup import LookupBatch, LookupFile, SearchCandidate, SearchTerm 
 from cleanup_interaction import Answer, Question, ReviewRow, StageEvent  # noqa: E402
 from report_events import Operation  # noqa: E402
 from tests.test_pipeline_utils import Interactor  # noqa: E402
+from tests.test_tag_publication import synthetic_audio  # noqa: E402
 from tests.test_tag_repository import write_mp3  # noqa: E402
 
 
-def test_review_dialog_defaults_to_skip_and_can_undo_selection() -> None:
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_review_dialog_defaults_to_skip_and_can_undo_selection(dry_run: bool) -> None:
     app = gui.QApplication.instance() or gui.QApplication([])
     window = gui.PreviewWindow()
     rows = (
-        ReviewRow(Path('First.mp3'), 'Old title', (('t', 'New filename'),)),
-        ReviewRow(Path('Second.mp3'), 'Protected', ()),
+        ReviewRow(
+            Path('First.mp3'),
+            'Old title',
+            (('t', 'New filename'), ('f', 'Title: Old → New')),
+        ),
+        ReviewRow(
+            Path('Second.mp3'),
+            'Protected',
+            (('e', 'Дополнить только title: Old → New, сохранив имя файла'),),
+        ),
     )
     question = Question('mismatch_review', 'Review', '', (), (), 'review', rows)
-    dialog = gui.PreviewDialog(question, window, dry_run=True)
+    dialog = gui.PreviewDialog(question, window, dry_run=dry_run)
     first, second = dialog.review_actions
+    buttons = dialog.findChild(gui.QDialogButtonBox)
+    assert buttons is not None
+    proceed, stop = buttons.buttons()
+    empty = 'Продолжить прогноз без правок' if dry_run else 'Продолжить без правок'
+    assert proceed.text() == empty
+    assert not proceed.icon().isNull() and not stop.icon().isNull()
     assert dialog.answer().value == ('n', 'n')
-    assert second.count() == 1
     first.setCurrentIndex(1)
     assert dialog.answer().value == ('t', 'n')
+    second.setCurrentIndex(1)
+    assert proceed.text() == (
+        'Учесть в прогнозе (2)' if dry_run else 'Применить 2 правок'
+    )
+    summary = dialog.findChild(gui.QPlainTextEdit)
+    assert summary is not None
+    assert 'First.mp3\nNew filename' in summary.toPlainText()
+    assert 'Second.mp3\nДополнить только title: Old → New' in summary.toPlainText()
+    first.setCurrentIndex(2)
+    assert dialog.answer().value == ('f', 'e')
+    assert 'First.mp3\nTitle: Old → New' in summary.toPlainText()
+    assert 'New filename' not in summary.toPlainText()
     first.setCurrentIndex(0)
+    assert 'First.mp3' not in summary.toPlainText()
+    second.setCurrentIndex(0)
+    assert proceed.text() == empty and not summary.toPlainText()
     assert dialog.answer().value == ('n', 'n')
     dialog.deleteLater()
     window.deleteLater()
@@ -74,6 +105,7 @@ def test_review_can_search_selected_rows_and_keep_skip_default(
     app = gui.QApplication.instance() or gui.QApplication([])
     window = gui.PreviewWindow()
     paths = (tmp_path / 'One.mp3', tmp_path / 'Two.mp3')
+    original = {path: write_mp3(path, artist='Artist').read_bytes() for path in paths}
     search_term = SearchTerm('Fixture track', 'Artist')
     calls = []
 
@@ -93,24 +125,122 @@ def test_review_can_search_selected_rows_and_keep_skip_default(
     dialog = gui.PreviewDialog(question, window, dry_run=True)
     dialog.show()
     monkeypatch.setattr(
-        gui.QMessageBox, 'question', lambda *_: gui.QMessageBox.StandardButton.Yes
+        gui.QMessageBox, 'question', lambda *_: gui.QMessageBox.StandardButton.No
     )
     controls = {
         button.text(): button for button in dialog.findChildren(gui.QPushButton)
     }
+    search = controls['Найти данные для выбранных']
+    stop = controls['Остановить поиск']
+    assert search.isEnabled() and not stop.isEnabled()
     assert not calls
     controls['Отметить доступные'].click()
-    controls['Найти данные для выбранных'].click()
+    search.click()
+    assert not calls and not lookup.pending
+    monkeypatch.setattr(
+        gui.QMessageBox, 'question', lambda *_: gui.QMessageBox.StandardButton.Yes
+    )
+    search.click()
+    assert not search.isEnabled() and stop.isEnabled()
     deadline = monotonic() + 2
     while dialog.review_actions[1].count() < 2 and monotonic() < deadline:
         app.processEvents()
         sleep(0.005)
     assert calls == [search_term]
+    assert search.isEnabled() and not stop.isEnabled()
     assert dialog.answer().value == ('n', 'n')
+    assert all(path.read_bytes() == data for path, data in original.items())
     dialog.review_actions[0].setCurrentIndex(1)
     assert dialog.answer().value == ('c1', 'n')
     dialog.reject()
     dialog.deleteLater()
+    window.deleteLater()
+    app.processEvents()
+
+
+@pytest.mark.parametrize(
+    ('dry_run', 'decision', 'repair'),
+    [
+        (False, 'apply', True),
+        (False, 'apply', False),
+        (True, 'apply', True),
+        (False, 'skip', True),
+        (False, 'stop', True),
+        (False, 'close', True),
+    ],
+)
+def test_deep_review_is_confirmed_once(
+    tmp_path: Path, dry_run: bool, decision: str, repair: bool
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    collection = tmp_path / 'collection'
+    collection.mkdir()
+    if repair:
+        target = collection / 'Fixture - Full title.mp3'
+        if not dry_run and decision == 'apply':
+            synthetic_audio(target, artist='Fixture', title='Full')
+        else:
+            write_mp3(target, artist='Fixture', title='Full')
+    else:
+        target = write_mp3(
+            collection / 'Different - Title.mp3', artist='Fixture', title='Title'
+        )
+    skipped = write_mp3(
+        collection / 'Filename Artist - Song.mp3', artist='Tag Artist', title='Song'
+    )
+    original = {path: path.read_bytes() for path in (target, skipped)}
+    questions: list[str] = []
+
+    def ask(question: Question, _stop: Event) -> Answer | None:
+        if question.kind == 'mismatch_review':
+            questions.append(question.kind)
+            dialog = gui.PreviewDialog(question, window, dry_run=dry_run)
+            for row, action in zip(question.rows, dialog.review_actions, strict=True):
+                if row.path == target and decision != 'skip':
+                    identifier = 'e' if repair else 't'
+                    action.setCurrentIndex(action.findData(identifier))
+                    assert action.currentData() == identifier
+            buttons = dialog.findChild(gui.QDialogButtonBox)
+            assert buttons is not None
+            proceed, stop = buttons.buttons()
+            callback = (
+                dialog.close
+                if decision == 'close'
+                else stop.click
+                if decision == 'stop'
+                else proceed.click
+            )
+            QTimer.singleShot(0, callback)
+            accepted = dialog.exec() == gui.QDialog.DialogCode.Accepted
+            answer = dialog.answer() if accepted else None
+            dialog.deleteLater()
+            return answer
+        if question.input_kind == 'exclude':
+            return Answer(())
+        questions.append(question.kind)
+        return Answer(question.default)
+
+    result = gui.run_cleanup(
+        collection,
+        mode='deep',
+        dry_run=dry_run,
+        interactor=Interactor(),
+        report_directory=tmp_path / 'logs',
+        ask=ask,
+    )
+    assert questions == ['mismatch_review']
+    assert result.status == (
+        'cancelled' if decision in ('stop', 'close') else 'completed'
+    )
+    assert skipped.read_bytes() == original[skipped]
+    if not repair:
+        renamed = collection / 'Fixture - Title.mp3'
+        assert not target.exists() and renamed.read_bytes() == original[target]
+    elif not dry_run and decision == 'apply':
+        assert ID3(target)['TIT2'].text == ['Full title']
+    else:
+        assert target.read_bytes() == original[target]
     window.deleteLater()
     app.processEvents()
 
