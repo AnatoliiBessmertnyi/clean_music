@@ -555,26 +555,51 @@ def test_deep_reviews_disagreements_before_applying(
     def ask(question: Question, _stop: Event) -> Answer:
         questions.append(question.kind)
         assert ctx.present_paths(ctx.file_ids(files)) == files
-        if question.kind == 'mismatch_review':
-            assert [row.path for row in question.rows] == files
-            assert [action for action, _ in question.rows[1].actions] == ['e']
-            assert 'потеря окончания' in question.rows[1].description
-            return Answer(('t', 't', 't'))
-        assert question.default == 'n'
-        assert files[1].name not in question.message
-        assert 'Actual - Song.mp3' in question.message
-        assert 'Different - Song.mp3' in question.message
+        assert question.kind == 'mismatch_review'
+        assert [row.path for row in question.rows] == files
+        assert [action for action, _ in question.rows[1].actions] == ['e']
+        assert 'потеря окончания' in question.rows[1].description
+        assert (
+            'Actual - Song.mp3 → Different - Song.mp3'
+            in dict(question.rows[0].actions)['t']
+        )
         if confirm:
             files[2].write_bytes(b'external change')
-        return Answer('y' if confirm else '')
+        return Answer(('t', 't', 't') if confirm else ('n', 'n', 'n'))
 
     result = stages.TagRenamingStage().execute(
         files, ctx, repo, CleanupInteractor(ui, Event(), ask)
     )
-    assert questions == ['mismatch_review', 'mismatch_review_confirm']
+    assert questions == ['mismatch_review']
     expected = [tmp_path / 'Different - Song.mp3', *files[1:]] if confirm else files
     assert result == expected
     assert all(path.exists() for path in files)
+
+
+@pytest.mark.usefixtures('model_platform_guard')
+def test_deep_cli_still_confirms_rename_and_truncated_tag_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    renamed = write_mp3(
+        tmp_path / 'Actual - Song.mp3', artist='Different', title='Song'
+    )
+    repaired = write_mp3(
+        tmp_path / 'Example - Full title.mp3', artist='Example', title='Full'
+    )
+    files = [renamed, repaired]
+    ctx = SessionContext(True, False, deep=True, target_dir=tmp_path)
+    repo, ui = TagRepository(), Interactor()
+    for path in files:
+        admit(ctx, path)
+    answers = Mock(side_effect=['1 t', '2 e', '', 'n', 'y'])
+    monkeypatch.setattr(ui, 'prompt', answers)
+
+    assert stages.TagRenamingStage().execute(files, ctx, repo, ui) == files
+    assert answers.call_count == 5
+    summary, repair = (call.args[0] for call in answers.call_args_list[-2:])
+    assert 'Применить выбранные правки?' in summary and renamed.name in summary
+    assert repaired.name in repair and "title: 'Full' → 'Full title'" in repair
+    assert repo.get_tags(repaired).tags == AudioTags('Example', 'Full title')
 
 
 @pytest.mark.usefixtures('model_platform_guard')
@@ -640,12 +665,10 @@ def test_deep_repairs_only_confirmed_truncated_field(
                 else ("title: 'Full' → 'Full Song'")
             )
             assert field in label
-            return Answer((action,))
-        assert question.kind == 'truncated_tag_confirm'
-        assert question.paths == (path,) and question.default == 'n'
-        if scenario == 'external':
-            write_mp3(path, artist=original.artist, title='External edit')
-        return Answer('' if scenario == 'decline' else 'y')
+            if scenario == 'external':
+                write_mp3(path, artist=original.artist, title='External edit')
+            return Answer(('n' if scenario == 'decline' else action,))
+        pytest.fail(f'Неожиданный вопрос: {question.kind}')
 
     stage = stages.TagRenamingStage()
     with ExitStack() as stack:
@@ -655,11 +678,7 @@ def test_deep_repairs_only_confirmed_truncated_field(
         assert stage.execute(
             [path], ctx, repo, CleanupInteractor(ui, Event(), ask)
         ) == [path]
-        assert questions == (
-            ['mismatch_review']
-            if scenario in ('both', 'ambiguous_id3')
-            else ['mismatch_review', 'truncated_tag_confirm']
-        )
+        assert questions == ['mismatch_review']
         if scenario in ('artist', 'title'):
             expected_artist = (
                 'In Flames' if scenario == 'artist' else physical_tags.artist
@@ -742,9 +761,8 @@ def test_deep_catalog_fill_requires_confirmation(
                 question.lookup.poll()
                 sleep(0.005)
             assert question.lookup.results[0].values == (('Artist', 'Fixture Song'),)
-            return Answer(('c1',))
-        assert question.kind == 'mismatch_review_confirm'
-        return Answer('y' if confirm else 'n')
+            return Answer(('c1' if confirm else 'n',))
+        pytest.fail(f'Неожиданный вопрос: {question.kind}')
 
     stage = stages.TagRenamingStage()
     with ExitStack() as stack:
