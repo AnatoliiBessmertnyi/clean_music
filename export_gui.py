@@ -26,12 +26,19 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
 )
 
 from export_cli import ExportCancelledError, export_mp3
+from gui_icons import gui_icon
 
 RESULT_LABELS = {
     'published': 'Готово',
     'peak_limited': 'Ограничено по пику',
     'skipped': 'Пропуск',
     'error': 'Отказ',
+}
+RESULT_ICONS = {
+    'published': 'success',
+    'peak_limited': 'warning',
+    'skipped': 'skip',
+    'error': 'error',
 }
 
 
@@ -63,7 +70,7 @@ class ExportPage(QWidget):
         ):
             controls.addWidget(QLabel(label), row, 0)
             controls.addWidget(field, row, 1)
-            choose = QPushButton('Выбрать…')
+            choose = QPushButton(gui_icon('folder'), 'Выбрать…')
             choose.clicked.connect(
                 lambda checked=False, title=label, path=field: self.choose(title, path)
             )
@@ -116,13 +123,13 @@ class ExportPage(QWidget):
 
         footer = QHBoxLayout()
         footer.addStretch()
-        self.open_report = QPushButton('Открыть отчёт')
+        self.open_report = QPushButton(gui_icon('report'), 'Открыть отчёт')
         self.open_report.clicked.connect(self.show_report)
-        self.open_folder = QPushButton('Открыть папку экспорта')
+        self.open_folder = QPushButton(gui_icon('folder'), 'Открыть папку экспорта')
         self.open_folder.clicked.connect(self.show_folder)
-        self.stop = QPushButton('Остановить')
+        self.stop = QPushButton(gui_icon('stop'), 'Остановить')
         self.stop.clicked.connect(self.cancel_run)
-        self.start = QPushButton('Экспортировать')
+        self.start = QPushButton(gui_icon('export'), 'Экспортировать')
         self.start.setObjectName('preview')
         self.start.clicked.connect(self.start_run)
         for button in (self.open_report, self.open_folder, self.stop, self.start):
@@ -242,6 +249,7 @@ class ExportPage(QWidget):
     @Slot(object, str, object)
     def add_entry(self, path: Path, status: str, fields: dict[str, object]) -> None:
         item = QTreeWidgetItem([path.as_posix(), RESULT_LABELS[status]])
+        item.setIcon(1, gui_icon(RESULT_ICONS[status]))
         item.setData(0, Qt.ItemDataRole.UserRole, len(self.rows))
         item.setToolTip(0, path.as_posix())
         self.rows.append((path, status, fields))
