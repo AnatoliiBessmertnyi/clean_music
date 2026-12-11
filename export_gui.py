@@ -9,6 +9,7 @@ from threading import Event, Thread
 from PySide6.QtCore import Qt, QUrl, Signal, Slot  # type: ignore[import-not-found]
 from PySide6.QtGui import QDesktopServices  # type: ignore[import-not-found]
 from PySide6.QtWidgets import (  # type: ignore[import-not-found]
+    QCheckBox,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
@@ -103,6 +104,12 @@ class ExportPage(QWidget):
         )
         layout.addWidget(self.message)
 
+        self.attention_only = QCheckBox('Только требующие внимания')
+        self.attention_only.setIcon(gui_icon('filter'))
+        self.attention_only.setEnabled(False)
+        self.attention_only.toggled.connect(self.filter_results)
+        layout.addWidget(self.attention_only)
+
         splitter = QSplitter()
         self.table = QTreeWidget()
         self.table.setRootIsDecorated(False)
@@ -163,6 +170,8 @@ class ExportPage(QWidget):
         self.report_path = None
         self.table.clear()
         self.rows.clear()
+        self.attention_only.setEnabled(False)
+        self.attention_only.setChecked(False)
         self.counts.clear()
         self.details.clear()
         self.update_summary()
@@ -235,6 +244,7 @@ class ExportPage(QWidget):
         self.progress.hide()
         self.controls.setEnabled(True)
         self.stop.setEnabled(False)
+        self.attention_only.setEnabled(bool(self.rows))
         self.open_report.setEnabled(report_path is not None)
         self.open_folder.setEnabled(report_path is not None)
         self.update_start()
@@ -261,6 +271,29 @@ class ExportPage(QWidget):
         self.update_summary()
         if self.table.currentItem() is None:
             self.table.setCurrentItem(item)
+
+    @Slot(bool)
+    def filter_results(self, attention_only: bool) -> None:
+        first_visible = None
+        for index, (_, status, _) in enumerate(self.rows):
+            item = self.table.topLevelItem(index)
+            assert item is not None
+            hidden = attention_only and status not in ('skipped', 'error')
+            item.setHidden(hidden)
+            if not hidden and first_visible is None:
+                first_visible = item
+        self.details.setPlaceholderText(
+            'Нет результатов, требующих внимания'
+            if attention_only and first_visible is None
+            else 'Выберите трек, чтобы увидеть подробности'
+        )
+        current = self.table.currentItem()
+        if current is None or current.isHidden():
+            if first_visible is None:
+                self.table.selectionModel().clear()
+                self.details.clear()
+            else:
+                self.table.setCurrentItem(first_visible)
 
     def show_details(self, item: QTreeWidgetItem | None) -> None:
         if item is None:

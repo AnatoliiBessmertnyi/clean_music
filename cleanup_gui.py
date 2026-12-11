@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QAbstractItemView,
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -87,6 +88,7 @@ RESULT_ICONS = {
     'отсутствует после запуска (удаление не подтверждено)': 'warning',
     'нет исходного снимка': 'warning',
 }
+ATTENTION_STATUSES = RESULT_ICONS.keys() - {'успех'}
 type ResultRow = PreviewRow | FileChange | Operation
 STYLESHEET = """
 QWidget { background: #1c1e21; color: #f0f0f1; font-size: 15px; }
@@ -577,6 +579,12 @@ class PreviewWindow(QMainWindow):
                 layout.addWidget(widget)
         self.show_phase('')
 
+        self.attention_only = QCheckBox('Только требующие внимания')
+        self.attention_only.setIcon(gui_icon('filter'))
+        self.attention_only.setEnabled(False)
+        self.attention_only.toggled.connect(self.filter_results)
+        layout.addWidget(self.attention_only)
+
         splitter = QSplitter()
         self.table = QTableView()
         self.model = PreviewTable()
@@ -715,6 +723,8 @@ class PreviewWindow(QMainWindow):
         self.save_report.setEnabled(False)
         self.report_path = None
         self.model.replace_rows([])
+        self.attention_only.setEnabled(False)
+        self.attention_only.setChecked(False)
         self.details.clear()
         self.heading.setText(
             'Предпросмотр выполняется' if dry_run else 'Очистка выполняется'
@@ -840,8 +850,32 @@ class PreviewWindow(QMainWindow):
             self.message.setToolTip('')
         self.message.setText(report_message)
         self.model.replace_rows(rows)
-        if rows:
-            self.table.selectRow(0)
+        self.attention_only.setEnabled(bool(rows))
+        self.filter_results(self.attention_only.isChecked())
+
+    @Slot(bool)
+    def filter_results(self, attention_only: bool) -> None:
+        first_visible = QModelIndex()
+        for index, row in enumerate(self.model.rows):
+            if isinstance(row, PreviewRow):
+                needs_attention = row.conflict or row.skipped
+            else:
+                status = row.result if isinstance(row, Operation) else row.status
+                needs_attention = status in ATTENTION_STATUSES
+            hidden = attention_only and not needs_attention
+            self.table.setRowHidden(index, hidden)
+            if not hidden and not first_visible.isValid():
+                first_visible = self.model.index(index, 0)
+        self.details.setPlaceholderText(
+            'Нет результатов, требующих внимания'
+            if attention_only and not first_visible.isValid()
+            else 'Выберите файл, чтобы увидеть подробности'
+        )
+        current = self.table.currentIndex()
+        if not current.isValid() or self.table.isRowHidden(current.row()):
+            self.table.setCurrentIndex(first_visible)
+            if not first_visible.isValid():
+                self.details.clear()
 
     @Slot(QModelIndex)
     def show_details(self, index: QModelIndex) -> None:
