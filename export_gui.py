@@ -1,6 +1,7 @@
 """Вкладка экспорта MP3 в Windows-клиенте."""
 
 import logging
+import os
 from collections import Counter
 from html import escape
 from pathlib import Path
@@ -9,6 +10,7 @@ from threading import Event, Thread
 from PySide6.QtCore import Qt, QUrl, Signal, Slot  # type: ignore[import-not-found]
 from PySide6.QtGui import QDesktopServices  # type: ignore[import-not-found]
 from PySide6.QtWidgets import (  # type: ignore[import-not-found]
+    QCheckBox,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
@@ -26,12 +28,19 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
 )
 
 from export_cli import ExportCancelledError, export_mp3
+from gui_icons import gui_icon
 
 RESULT_LABELS = {
     'published': 'Готово',
     'peak_limited': 'Ограничено по пику',
     'skipped': 'Пропуск',
     'error': 'Отказ',
+}
+RESULT_ICONS = {
+    'published': 'success',
+    'peak_limited': 'warning',
+    'skipped': 'skip',
+    'error': 'error',
 }
 
 
@@ -46,6 +55,7 @@ class ExportPage(QWidget):
         self.running = False
         self.cancellation = Event()
         self.report_path: Path | None = None
+        self.export_destination: Path | None = None
         self.counts: Counter[str] = Counter()
         self.rows: list[tuple[Path, str, dict[str, object]]] = []
 
@@ -63,7 +73,7 @@ class ExportPage(QWidget):
         ):
             controls.addWidget(QLabel(label), row, 0)
             controls.addWidget(field, row, 1)
-            choose = QPushButton('Выбрать…')
+            choose = QPushButton(gui_icon('folder'), 'Выбрать…')
             choose.clicked.connect(
                 lambda checked=False, title=label, path=field: self.choose(title, path)
             )
@@ -83,6 +93,8 @@ class ExportPage(QWidget):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
+        self.report_status = QLabel()
+        layout.addWidget(self.report_status)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setFixedHeight(7)
@@ -95,6 +107,12 @@ class ExportPage(QWidget):
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         layout.addWidget(self.message)
+
+        self.attention_only = QCheckBox('Только требующие внимания')
+        self.attention_only.setIcon(gui_icon('filter'))
+        self.attention_only.setEnabled(False)
+        self.attention_only.toggled.connect(self.filter_results)
+        layout.addWidget(self.attention_only)
 
         splitter = QSplitter()
         self.table = QTreeWidget()
@@ -116,13 +134,13 @@ class ExportPage(QWidget):
 
         footer = QHBoxLayout()
         footer.addStretch()
-        self.open_report = QPushButton('Открыть отчёт')
+        self.open_report = QPushButton(gui_icon('report'), 'Открыть отчёт')
         self.open_report.clicked.connect(self.show_report)
-        self.open_folder = QPushButton('Открыть папку экспорта')
+        self.open_folder = QPushButton(gui_icon('folder'), 'Открыть папку экспорта')
         self.open_folder.clicked.connect(self.show_folder)
-        self.stop = QPushButton('Остановить')
+        self.stop = QPushButton(gui_icon('stop'), 'Остановить')
         self.stop.clicked.connect(self.cancel_run)
-        self.start = QPushButton('Экспортировать')
+        self.start = QPushButton(gui_icon('export'), 'Экспортировать')
         self.start.setObjectName('preview')
         self.start.clicked.connect(self.start_run)
         for button in (self.open_report, self.open_folder, self.stop, self.start):
@@ -154,8 +172,12 @@ class ExportPage(QWidget):
         self.busy_changed.emit(True)
         self.cancellation.clear()
         self.report_path = None
+        self.export_destination = None
+        self.report_status.clear()
         self.table.clear()
         self.rows.clear()
+        self.attention_only.setEnabled(False)
+        self.attention_only.setChecked(False)
         self.counts.clear()
         self.details.clear()
         self.update_summary()
@@ -205,7 +227,7 @@ class ExportPage(QWidget):
 
     @Slot(str)
     def show_progress(self, progress: str) -> None:
-        if not self.cancellation.is_set():
+        if self.running and not self.cancellation.is_set():
             self.message.setText(progress)
 
     @Slot()
@@ -214,19 +236,42 @@ class ExportPage(QWidget):
             self.cancellation.set()
             self.stop.setEnabled(False)
             self.heading.setText('Экспорт останавливается')
-            self.message.setText('Ожидание безопасной остановки…')
+            self.message.setText(
+                'Запрос принят. Ожидаем безопасной остановки. '
+                'Уже опубликованные копии сохранятся.'
+            )
 
     @Slot(str, str, object)
     def finish_run(self, status: str, message: str, report_path: Path | None) -> None:
         self.running = False
-        self.report_path = report_path
+        # The callback runs inside the guarded destination, after report creation.
+        self.export_destination = (
+            report_path.parent if report_path is not None else None
+        )
+        self.report_path = (
+            report_path
+            if report_path is not None and os.path.isfile(report_path)
+            else None
+        )
         self.heading.setText(status)
         self.message.setText(message)
         self.progress.hide()
         self.controls.setEnabled(True)
         self.stop.setEnabled(False)
-        self.open_report.setEnabled(report_path is not None)
-        self.open_folder.setEnabled(report_path is not None)
+        self.attention_only.setEnabled(bool(self.rows))
+        self.open_report.setEnabled(self.report_path is not None)
+        self.report_status.setText(
+            'Отчёт доступен' if self.report_path is not None else 'Отчёт недоступен'
+        )
+        self.open_folder.setEnabled(
+            self.export_destination is not None
+            and os.path.isdir(self.export_destination)
+        )
+        self.summary.setText(
+            'По полученным результатам · ' + self.summary.text()
+            if self.rows
+            else 'Нет подтверждённых результатов.'
+        )
         self.update_start()
         self.busy_changed.emit(False)
 
@@ -242,6 +287,7 @@ class ExportPage(QWidget):
     @Slot(object, str, object)
     def add_entry(self, path: Path, status: str, fields: dict[str, object]) -> None:
         item = QTreeWidgetItem([path.as_posix(), RESULT_LABELS[status]])
+        item.setIcon(1, gui_icon(RESULT_ICONS[status]))
         item.setData(0, Qt.ItemDataRole.UserRole, len(self.rows))
         item.setToolTip(0, path.as_posix())
         self.rows.append((path, status, fields))
@@ -250,6 +296,29 @@ class ExportPage(QWidget):
         self.update_summary()
         if self.table.currentItem() is None:
             self.table.setCurrentItem(item)
+
+    @Slot(bool)
+    def filter_results(self, attention_only: bool) -> None:
+        first_visible = None
+        for index, (_, status, _) in enumerate(self.rows):
+            item = self.table.topLevelItem(index)
+            assert item is not None
+            hidden = attention_only and status not in ('skipped', 'error')
+            item.setHidden(hidden)
+            if not hidden and first_visible is None:
+                first_visible = item
+        self.details.setPlaceholderText(
+            'Нет результатов, требующих внимания'
+            if attention_only and first_visible is None
+            else 'Выберите трек, чтобы увидеть подробности'
+        )
+        current = self.table.currentItem()
+        if current is None or current.isHidden():
+            if first_visible is None:
+                self.table.selectionModel().clear()
+                self.details.clear()
+            else:
+                self.table.setCurrentItem(first_visible)
 
     def show_details(self, item: QTreeWidgetItem | None) -> None:
         if item is None:
@@ -280,13 +349,19 @@ class ExportPage(QWidget):
     @Slot()
     def show_report(self) -> None:
         if self.report_path is not None:
-            self.open_path(self.report_path)
+            available = os.path.isfile(self.report_path)
+            if not available:
+                self.open_report.setEnabled(False)
+                self.report_status.setText('Отчёт недоступен')
+            self.open_path(self.report_path, available=available)
 
     @Slot()
     def show_folder(self) -> None:
-        if self.report_path is not None:
-            self.open_path(self.report_path.parent)
+        if self.export_destination is not None:
+            available = os.path.isdir(self.export_destination)
+            self.open_folder.setEnabled(available)
+            self.open_path(self.export_destination, available=available)
 
-    def open_path(self, path: Path) -> None:
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+    def open_path(self, path: Path, *, available: bool) -> None:
+        if not available or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
             self.message.setText(f'Не удалось открыть: {path}')

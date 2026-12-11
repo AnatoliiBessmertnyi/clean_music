@@ -2,7 +2,12 @@ from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 
 from catalog_lookup import LookupBatch, LookupFile, SearchTerm
-from cleanup_interaction import ReviewRow, ask_cleanup, review_cleanup
+from cleanup_interaction import (
+    ReviewRow,
+    ask_cleanup,
+    has_question_handler,
+    review_cleanup,
+)
 from context import SessionContext
 from file_operations import FileExecutor
 from interactor import UserInteractor
@@ -141,32 +146,32 @@ def review_deep(
     finally:
         if lookup:
             lookup.stop()
-    summary = '\n'.join(
-        f'{index + 1}. {rows[index].path.name} | '
-        f'{dict(rows[index].with_lookup(lookup, index).actions)[action]}'
-        for index, action in sorted(selected.items())
-        if action != 'e'
-    )
-    if (
-        summary
-        and ask_cleanup(
-            interactor,
-            f'{summary}\nПрименить выбранные правки? (y/n) [n]: ',
-            description='Применить выбранные правки?\n' + summary,
-            kind='mismatch_review_confirm',
-            default='n',
-            options=(('y', 'Применить'), ('n', 'Пропустить')),
+    cli_review = not has_question_handler(interactor)
+    if cli_review:
+        summary = '\n'.join(
+            f'{index + 1}. {rows[index].path.name} | '
+            f'{dict(rows[index].with_lookup(lookup, index).actions)[action]}'
+            for index, action in sorted(selected.items())
+            if action != 'e'
         )
-        != 'y'
-    ):
-        selected = {
-            index: action for index, action in selected.items() if action == 'e'
-        }
+        if (
+            summary
+            and ask_cleanup(
+                interactor,
+                f'{summary}\nПрименить выбранные правки? (y/n) [n]: ',
+                kind='mismatch_review_confirm',
+                default='n',
+            )
+            != 'y'
+        ):
+            selected = {
+                index: action for index, action in selected.items() if action == 'e'
+            }
 
     for index, action in selected.items():
         path = rows[index].path
         expected = expected_by_path[path]
-        if action == 'e':
+        if action == 'e' and cli_review:
             change = dict(rows[index].actions)[action]
             if (
                 ask_cleanup(
@@ -174,8 +179,6 @@ def review_deep(
                     f'{path.name}\n{change}\nЗаписать? (y/n) [n]: ',
                     kind='truncated_tag_confirm',
                     default='n',
-                    options=(('y', 'Записать'), ('n', 'Пропустить')),
-                    paths=(path,),
                 )
                 != 'y'
             ):
