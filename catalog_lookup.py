@@ -258,6 +258,8 @@ class LookupBatch:
         self._stop.set()
 
     def poll(self) -> tuple[int, ...]:
+        # Snapshot before draining: a finished worker cannot enqueue more results.
+        finished = self._thread is not None and not self._thread.is_alive()
         changed: list[int] = []
         while True:
             try:
@@ -267,7 +269,7 @@ class LookupBatch:
             self.results[index] = result
             self.pending.discard(index)
             changed.append(index)
-        if self._thread is not None and not self._thread.is_alive():
+        if finished:
             changed.extend(sorted(self.pending))
             self.pending.clear()
         return tuple(changed)

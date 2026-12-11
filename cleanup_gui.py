@@ -318,7 +318,7 @@ class PreviewDialog(QDialog):
 
         details = QPlainTextEdit()
         details.setReadOnly(True)
-        details.setPlaceholderText('Выберите строку, чтобы увидеть найденные записи.')
+        details.setPlaceholderText('Выберите строку, чтобы увидеть подробности поиска.')
         layout.addWidget(details)
         controls = QHBoxLayout()
         select_all = QPushButton(gui_icon('select-all'), 'Отметить доступные')
@@ -333,7 +333,25 @@ class PreviewDialog(QDialog):
         def show_details() -> None:
             row = table.currentRow()
             result = lookup.results.get(row)
-            details.setPlainText(result.message if result else '')
+            cell = search_cells.get(row)
+            status = cell.text() if cell and cell.text() != 'Выбрать' else ''
+            details.setPlainText(result.message if result else status)
+
+        def selected_rows() -> tuple[int, ...]:
+            return tuple(
+                index
+                for index, cell in search_cells.items()
+                if cell.checkState() == Qt.CheckState.Checked
+                and index not in lookup.results
+            )
+
+        def update_search_controls() -> None:
+            busy = bool(lookup.pending)
+            search.setEnabled(not busy and bool(selected_rows()))
+            select_all.setEnabled(
+                not busy and search_cells.keys() != lookup.results.keys()
+            )
+            stop.setEnabled(busy)
 
         def select_available() -> None:
             for index, cell in search_cells.items():
@@ -341,12 +359,7 @@ class PreviewDialog(QDialog):
                     cell.setCheckState(Qt.CheckState.Checked)
 
         def launch() -> None:
-            selected = tuple(
-                index
-                for index, cell in search_cells.items()
-                if cell.checkState() == Qt.CheckState.Checked
-                and index not in lookup.results
-            )
+            selected = selected_rows()
             if not selected:
                 return
             count = lookup.planned_requests(selected)
@@ -364,19 +377,27 @@ class PreviewDialog(QDialog):
             ):
                 return
             if lookup.start(selected):
-                search.setEnabled(False)
-                stop.setEnabled(True)
                 for index in selected:
                     search_cells[index].setText('В очереди')
+                update_search_controls()
+                show_details()
 
         def refresh() -> None:
-            for index in lookup.poll():
+            changed = lookup.poll()
+            for index in changed:
                 cell = search_cells[index]
                 if index in lookup.results:
                     result = lookup.results[index]
-                    cell.setText('Результат')
+                    # The catalog returns these fixed messages for single outcomes.
+                    status = {
+                        'Совпадений нет': 'Совпадений нет',
+                        'Истекли 3 секунды ожидания': 'Ошибка поиска',
+                        'Каталог недоступен или вернул ошибку': 'Ошибка поиска',
+                    }.get(result.message, 'Найдены варианты')
+                    cell.setText(status)
                     cell.setToolTip(result.message)
                     cell.setCheckState(Qt.CheckState.Unchecked)
+                    cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                     action = self.review_actions[index]
                     row = self.question.rows[index]
                     for identifier, label in row.with_lookup(lookup, index).actions[
@@ -388,10 +409,9 @@ class PreviewDialog(QDialog):
                         )
                 else:
                     cell.setText('Поиск остановлен')
-            if not lookup.pending:
-                search.setEnabled(True)
-                stop.setEnabled(False)
-            if table.currentRow() in lookup.results and not details.toPlainText():
+            if changed:
+                update_search_controls()
+            if table.currentRow() in changed:
                 show_details()
 
         timer = QTimer(self)
@@ -401,7 +421,9 @@ class PreviewDialog(QDialog):
         search.clicked.connect(launch)
         stop.clicked.connect(lookup.stop)
         table.currentCellChanged.connect(show_details)
+        table.itemChanged.connect(update_search_controls)
         self.finished.connect(lookup.stop)
+        update_search_controls()
 
     def answer(self) -> Answer:
         if self.question.input_kind == 'review':

@@ -267,7 +267,7 @@ def test_review_can_search_selected_rows_and_keep_skip_default(
     )
     rows = tuple(ReviewRow(path, 'Missing title', ()) for path in paths)
     question = Question('mismatch_review', 'Review', '', (), (), 'review', rows, lookup)
-    dialog = gui.PreviewDialog(question, window, dry_run=True)
+    dialog = gui.PreviewDialog(question, window, dry_run=False)
     dialog.show()
     monkeypatch.setattr(
         gui.QMessageBox, 'question', lambda *_: gui.QMessageBox.StandardButton.No
@@ -277,7 +277,17 @@ def test_review_can_search_selected_rows_and_keep_skip_default(
     }
     search = controls['Найти данные для выбранных']
     stop = controls['Остановить поиск']
-    assert search.isEnabled() and not stop.isEnabled()
+    table = dialog.findChild(gui.QTableWidget)
+    assert table is not None
+    cell = table.item(0, 3)
+    assert cell is not None
+    table.setCurrentCell(0, 0)
+    _, details = dialog.findChildren(gui.QPlainTextEdit)
+    assert not search.isEnabled() and not stop.isEnabled()
+    cell.setCheckState(gui.Qt.CheckState.Checked)
+    assert search.isEnabled()
+    cell.setCheckState(gui.Qt.CheckState.Unchecked)
+    assert not search.isEnabled()
     assert not calls
     controls['Отметить доступные'].click()
     search.click()
@@ -292,11 +302,86 @@ def test_review_can_search_selected_rows_and_keep_skip_default(
         app.processEvents()
         sleep(0.005)
     assert calls == [search_term]
-    assert search.isEnabled() and not stop.isEnabled()
+    assert not search.isEnabled() and not stop.isEnabled()
+    assert cell.text() == 'Найдены варианты'
+    assert 'Fixture track' in details.toPlainText()
     assert dialog.answer().value == ('n', 'n')
     assert all(path.read_bytes() == data for path, data in original.items())
     dialog.review_actions[0].setCurrentIndex(1)
     assert dialog.answer().value == ('c1', 'n')
+    dialog.reject()
+    dialog.deleteLater()
+    window.deleteLater()
+    app.processEvents()
+
+
+@pytest.mark.parametrize(
+    ('outcome', 'status', 'message'),
+    [
+        ('empty', 'Совпадений нет', 'Совпадений нет'),
+        ('error', 'Ошибка поиска', 'Каталог недоступен или вернул ошибку'),
+        ('stop', 'Поиск остановлен', 'Поиск остановлен'),
+    ],
+)
+def test_review_shows_search_outcome_for_current_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    status: str,
+    message: str,
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    paths = (tmp_path / 'One.mp3', tmp_path / 'Two.mp3')
+    term = SearchTerm('Fixture track')
+    entered = Event()
+
+    def fetch(_term: SearchTerm, stop: Event) -> tuple[SearchCandidate, ...]:
+        entered.set()
+        if outcome == 'error':
+            raise OSError
+        if outcome == 'stop':
+            stop.wait(2)
+        return ()
+
+    lookup = LookupBatch({0: LookupFile(term, paths[0], '', '', True)}, fetch=fetch)
+    rows = tuple(ReviewRow(path, 'Missing tags', ()) for path in paths)
+    question = Question('mismatch_review', 'Review', '', (), (), 'review', rows, lookup)
+    dialog = gui.PreviewDialog(question, window, dry_run=False)
+    dialog.show()
+    monkeypatch.setattr(
+        gui.QMessageBox, 'question', lambda *_: gui.QMessageBox.StandardButton.Yes
+    )
+    controls = {
+        button.text(): button for button in dialog.findChildren(gui.QPushButton)
+    }
+    search = controls['Найти данные для выбранных']
+    stop = controls['Остановить поиск']
+    table = dialog.findChild(gui.QTableWidget)
+    assert table is not None
+    cell = table.item(0, 3)
+    assert cell is not None
+    _, details = dialog.findChildren(gui.QPlainTextEdit)
+    table.setCurrentCell(0, 0)
+    cell.setCheckState(gui.Qt.CheckState.Checked)
+    search.click()
+    assert cell.text() == details.toPlainText() == 'В очереди'
+    assert not search.isEnabled() and stop.isEnabled()
+    if outcome == 'stop':
+        assert entered.wait(1)
+        stop.click()
+    deadline = monotonic() + 2
+    while stop.isEnabled() and monotonic() < deadline:
+        app.processEvents()
+        sleep(0.005)
+    assert not stop.isEnabled()
+    assert search.isEnabled() == (outcome == 'stop')
+    assert cell.text() == status and details.toPlainText() == message
+    table.setCurrentCell(1, 0)
+    assert details.toPlainText() == ''
+    table.setCurrentCell(0, 0)
+    assert details.toPlainText() == message
+    assert dialog.answer().value == ('n', 'n')
     dialog.reject()
     dialog.deleteLater()
     window.deleteLater()
