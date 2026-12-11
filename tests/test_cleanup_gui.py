@@ -19,7 +19,8 @@ from PySide6.QtTest import QTest  # type: ignore[import-not-found]  # noqa: E402
 import cleanup_gui as gui  # noqa: E402
 import deep_review  # noqa: E402
 from catalog_lookup import LookupBatch, LookupFile, SearchCandidate, SearchTerm  # noqa: E402
-from cleanup_interaction import Answer, Question, ReviewRow, StageEvent  # noqa: E402
+from cleanup_interaction import Answer, EventHandler, Question, ReviewRow, StageEvent  # noqa: E402
+from cleanup_runner import CleanupResult, CleanupStatus  # noqa: E402
 from report_events import Operation  # noqa: E402
 from tests.test_pipeline_utils import Interactor  # noqa: E402
 from tests.test_tag_publication import synthetic_audio  # noqa: E402
@@ -159,6 +160,87 @@ def test_cleanup_result_filter_keeps_summary_and_visible_details(dry_run: bool) 
     assert window.details.placeholderText() == 'Нет результатов, требующих внимания'
     window.close()
     app.processEvents()
+
+
+@pytest.mark.parametrize(
+    ('status', 'dry_run', 'heading'),
+    [
+        ('completed', True, 'Предпросмотр завершён'),
+        ('cancelled', True, 'Предпросмотр отменён'),
+        ('cancelled', False, 'Очистка отменена'),
+        ('failed', False, 'Сбой очистки'),
+        ('report_unavailable', False, 'Очистка не начата'),
+    ],
+)
+def test_cleanup_result_without_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: CleanupStatus,
+    dry_run: bool,
+    heading: str,
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    window = gui.PreviewWindow()
+    track = str(tmp_path / 'track.mp3')
+
+    def run_cleanup(
+        directory: Path, *, on_event: EventHandler, **options: object
+    ) -> CleanupResult:
+        if status != 'report_unavailable':
+            on_event(
+                Operation(
+                    'tags',
+                    track,
+                    'ПРЕДЛОЖЕНИЕ' if dry_run else 'успех',
+                    '',
+                    proposed=dry_run,
+                    originals=(track,),
+                )
+            )
+            on_event(
+                Operation(
+                    'rename',
+                    track,
+                    'отказ',
+                    'Имя занято',
+                    proposed=dry_run,
+                    originals=(track,),
+                )
+            )
+        return CleanupResult(status, tmp_path / 'missing.log', False)
+
+    monkeypatch.setattr(gui, 'run_cleanup', run_cleanup)
+    window.directory.setText(str(tmp_path))
+    window.start_run(dry_run=dry_run)
+    deadline = monotonic() + 5
+    while window.running and monotonic() < deadline:
+        app.processEvents()
+        sleep(0.005)
+    assert not window.running
+    assert window.heading.text() == heading
+    assert window.report_status.text() == 'Отчёт недоступен'
+    assert not window.open_report.isEnabled() and not window.save_report.isEnabled()
+    if status == 'report_unavailable':
+        assert not window.model.rows
+        assert 'нет подтверждённых данных' in window.summary.text()
+    else:
+        assert len(window.model.rows) == 2
+        assert 'Сверка: неполная' in window.summary.text()
+        window.attention_only.click()
+        assert window.table.isRowHidden(0) and not window.table.isRowHidden(1)
+        details = window.details.toPlainText()
+        assert (
+            'Переименование' in details
+            and 'отказ' in details
+            and 'Имя занято' in details
+        )
+        if dry_run:
+            assert 'Записей без сверки: 2' in window.summary.text()
+            assert 'теги записаны' not in details
+        else:
+            assert 'Подтверждённые операции: 1' in window.summary.text()
+            assert 'теги записаны' in details
+    window.close()
 
 
 def test_review_can_search_selected_rows_and_keep_skip_default(
