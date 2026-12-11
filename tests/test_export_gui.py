@@ -93,6 +93,7 @@ def test_export_window(
             sleep(0.005)
         assert not page.running and window.tabs.isTabEnabled(0)
         assert page.report_path is not None
+        assert page.report_status.text() == 'Отчёт доступен'
         assert page.open_report.isEnabled() and page.open_folder.isEnabled()
         opened: list[str] = []
         monkeypatch.setattr(
@@ -189,3 +190,75 @@ def test_export_window(
     finally:
         resume.set()
         window.close()
+
+
+@pytest.mark.parametrize('outcome', ['completed', 'stopped', 'failed', 'unconfirmed'])
+def test_export_result_without_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    app = gui.QApplication.instance() or gui.QApplication([])
+    page = export_gui.ExportPage()
+    requested = tmp_path / 'requested'
+    requested.mkdir()
+    actual = tmp_path / 'actual'
+    actual.mkdir()
+
+    def export(source: Path, destination: Path, **options: Any) -> int:
+        if outcome == 'unconfirmed':
+            raise OSError('Назначение не прошло проверку')
+        report = actual / 'report.jsonl'
+        report.touch()
+        options['on_report'](report)
+        options['on_entry'](Path('track.mp3'), 'skipped', {'reason': 'Уже существует'})
+        report.unlink()
+        if outcome == 'failed':
+            raise OSError('Синтетический сбой после обработки трека')
+        if outcome == 'stopped':
+            raise export_gui.ExportCancelledError
+        return 0
+
+    monkeypatch.setattr(export_gui, 'export_mp3', export)
+    page.source.setText(str(tmp_path / 'source'))
+    page.destination.setText(str(requested))
+    page.start.click()
+    deadline = monotonic() + 5
+    while page.running and monotonic() < deadline:
+        app.processEvents()
+        sleep(0.005)
+    assert not page.running
+    assert (
+        page.heading.text()
+        == {
+            'completed': 'Экспорт завершён',
+            'stopped': 'Экспорт остановлен',
+            'failed': 'Экспорт прерван из-за ошибки',
+            'unconfirmed': 'Экспорт прерван из-за ошибки',
+        }[outcome]
+    )
+    assert page.report_status.text() == 'Отчёт недоступен'
+    assert not page.open_report.isEnabled()
+    assert page.open_folder.isEnabled() == (outcome != 'unconfirmed')
+    opened: list[Path] = []
+
+    def reject_open(url: Any) -> bool:
+        opened.append(Path(url.toLocalFile()))
+        return False
+
+    monkeypatch.setattr(
+        export_gui,
+        'QDesktopServices',
+        type('Desktop', (), {'openUrl': reject_open}),
+    )
+    page.show_folder()
+    if outcome == 'unconfirmed':
+        assert not opened
+        assert page.table.topLevelItemCount() == 0
+        assert 'Нет подтверждённых результатов' in page.summary.text()
+    else:
+        assert opened == [actual]
+        assert 'Не удалось открыть' in page.message.text()
+        assert page.table.topLevelItemCount() == 1
+        assert 'Пропуски: 1' in page.summary.text()
+        page.attention_only.click()
+        assert 'Уже существует' in page.details.toPlainText()
+    page.close()

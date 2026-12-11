@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from html import escape
 from pathlib import Path
@@ -469,11 +470,21 @@ class PreviewWorker:
                 ask=self.ask,
                 on_event=self.observe,
             )
-            if dry_run:
-                rows.extend(preview_rows(result.changes, self.operations))
         except Exception as exc:
             self.display_error(str(exc) or type(exc).__name__)
-        if not dry_run:
+        if dry_run:
+            changes = result.changes if result else ()
+            rows.extend(preview_rows(changes, self.operations))
+            covered = {os.path.normcase(change.path) for change in changes}
+            rows.extend(
+                operation
+                for operation in self.operations
+                if not any(
+                    os.path.normcase(path) in covered
+                    for path in operation.originals or (operation.path,)
+                )
+            )
+        else:
             rows.extend(
                 operation for operation in self.operations if not operation.proposed
             )
@@ -562,6 +573,7 @@ class PreviewWindow(QMainWindow):
         self.heading.setObjectName('heading')
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.report_status = QLabel()
         self.phases = QLabel()
         self.phases.setObjectName('phases')
         self.phases.setTextFormat(Qt.TextFormat.RichText)
@@ -569,7 +581,7 @@ class PreviewWindow(QMainWindow):
         self.stage = QLabel()
         self.stage.setWordWrap(True)
         for section_widgets in (
-            (self.heading, self.summary),
+            (self.heading, self.summary, self.report_status),
             (self.phases, self.stage),
         ):
             line = QFrame()
@@ -730,6 +742,7 @@ class PreviewWindow(QMainWindow):
             'Предпросмотр выполняется' if dry_run else 'Очистка выполняется'
         )
         self.summary.clear()
+        self.report_status.clear()
         self.message.clear()
         self.message.setToolTip('')
         self.show_phase('Проверка папки')
@@ -795,9 +808,13 @@ class PreviewWindow(QMainWindow):
         self.tabs.setTabEnabled(1, True)
         self.controls.setEnabled(True)
         self.stop.setEnabled(False)
-        self.report_path = result.report_path if result else None
+        path = result.report_path if result else None
+        self.report_path = path if path is not None and os.path.isfile(path) else None
         self.open_report.setEnabled(self.report_path is not None)
         self.save_report.setEnabled(self.report_path is not None)
+        self.report_status.setText(
+            'Отчёт доступен' if self.report_path is not None else 'Отчёт недоступен'
+        )
         status = result.status if result else 'failed'
         self.update_apply()
         self.heading.setText(
@@ -809,7 +826,9 @@ class PreviewWindow(QMainWindow):
                 if self.dry_run
                 else 'Очистка отменена',
                 'failed': 'Сбой предпросмотра' if self.dry_run else 'Сбой очистки',
-                'report_unavailable': 'Отчёт недоступен',
+                'report_unavailable': 'Предпросмотр не начат'
+                if self.dry_run
+                else 'Очистка не начата',
             }[status]
         )
         if not self.dry_run:
@@ -822,7 +841,8 @@ class PreviewWindow(QMainWindow):
             )
         else:
             self.stage.clear()
-        if self.dry_run and (rows or status == 'completed'):
+        verified = result is not None and result.verification_complete
+        if self.dry_run:
             previews = [row for row in rows if isinstance(row, PreviewRow)]
             self.summary.setText(
                 f'Проверено: {len(previews)}   ·   С предложениями: {sum(row.proposed for row in previews)}'
@@ -830,19 +850,31 @@ class PreviewWindow(QMainWindow):
                 f'   ·   Конфликты: {sum(row.conflict for row in previews)}'
                 f'   ·   Пропуски: {sum(row.skipped for row in previews)}'
             )
+            observed = len(rows) - len(previews)
+            if observed:
+                self.summary.setText(
+                    self.summary.text() + f'   ·   Записей без сверки: {observed}'
+                )
         report_message = ''
         if self.dry_run:
             report_message = 'Прогноз не записывает изменения в коллекцию.'
-            if result and result.report_path and not result.verification_complete:
-                report_message += ' Сверка неполна.'
         else:
             operations = [row for row in rows if isinstance(row, Operation)]
             self.summary.setText(
                 f'Подтверждённые операции: {sum(row.result == "успех" for row in operations)}'
                 f'   ·   Пропуски: {sum(row.result == "пропуск" for row in operations)}'
                 f'   ·   Конфликты и отказы: {sum(row.result in ("конфликт", "отказ", "блокировка", "неопределённость") for row in operations)}'
-                f'   ·   Сверка: {"полная" if result and result.verification_complete else "неполная"}'
             )
+        verification = (
+            'Сверка: полная'
+            if verified
+            else (
+                'Сверка: неполная. Показаны доступные результаты.'
+                if rows
+                else 'Сверка: нет подтверждённых данных.'
+            )
+        )
+        self.summary.setText(self.summary.text() + '\n' + verification)
         if errors:
             self.message.setToolTip(errors)
             report_message += '\n' + errors.splitlines()[0]
@@ -884,6 +916,25 @@ class PreviewWindow(QMainWindow):
             return
         row = self.model.rows[index.row()]
         if isinstance(row, Operation):
+            tags_written = (
+                not row.proposed
+                and row.kind == 'rename'
+                and row.result in ATTENTION_STATUSES
+                and any(
+                    isinstance(operation, Operation)
+                    and operation.kind == 'tags'
+                    and operation.result == 'успех'
+                    and not operation.proposed
+                    and (
+                        (
+                            row.identity is not None
+                            and row.identity == operation.identity
+                        )
+                        or not set(row.originals).isdisjoint(operation.originals)
+                    )
+                    for operation in self.model.rows
+                )
+            )
             operation_details = (
                 OPERATION_NAMES.get(row.kind, row.kind),
                 row.result,
@@ -893,6 +944,7 @@ class PreviewWindow(QMainWindow):
                 row.reason,
                 f'Исполнитель: {row.artist}' if row.artist is not None else '',
                 f'Название: {row.title}' if row.title is not None else '',
+                'Для этого файла теги записаны.' if tags_written else '',
             )
             self.details.setHtml(
                 ''.join(
@@ -934,10 +986,17 @@ class PreviewWindow(QMainWindow):
 
     @Slot()
     def show_report(self) -> None:
-        if self.report_path and not QDesktopServices.openUrl(
-            QUrl.fromLocalFile(str(self.report_path))
-        ):
-            self.message.setText(f'Не удалось открыть отчёт: {self.report_path}')
+        if self.report_path is None:
+            return
+        path = self.report_path
+        available = os.path.isfile(path)
+        if not available:
+            self.report_path = None
+            self.open_report.setEnabled(False)
+            self.save_report.setEnabled(False)
+            self.report_status.setText('Отчёт недоступен')
+        if not available or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.message.setText(f'Не удалось открыть отчёт: {path}')
 
     @Slot()
     def copy_report(self) -> None:

@@ -1,6 +1,7 @@
 """Вкладка экспорта MP3 в Windows-клиенте."""
 
 import logging
+import os
 from collections import Counter
 from html import escape
 from pathlib import Path
@@ -54,6 +55,7 @@ class ExportPage(QWidget):
         self.running = False
         self.cancellation = Event()
         self.report_path: Path | None = None
+        self.export_destination: Path | None = None
         self.counts: Counter[str] = Counter()
         self.rows: list[tuple[Path, str, dict[str, object]]] = []
 
@@ -91,6 +93,8 @@ class ExportPage(QWidget):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
+        self.report_status = QLabel()
+        layout.addWidget(self.report_status)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setFixedHeight(7)
@@ -168,6 +172,8 @@ class ExportPage(QWidget):
         self.busy_changed.emit(True)
         self.cancellation.clear()
         self.report_path = None
+        self.export_destination = None
+        self.report_status.clear()
         self.table.clear()
         self.rows.clear()
         self.attention_only.setEnabled(False)
@@ -238,15 +244,34 @@ class ExportPage(QWidget):
     @Slot(str, str, object)
     def finish_run(self, status: str, message: str, report_path: Path | None) -> None:
         self.running = False
-        self.report_path = report_path
+        # The callback runs inside the guarded destination, after report creation.
+        self.export_destination = (
+            report_path.parent if report_path is not None else None
+        )
+        self.report_path = (
+            report_path
+            if report_path is not None and os.path.isfile(report_path)
+            else None
+        )
         self.heading.setText(status)
         self.message.setText(message)
         self.progress.hide()
         self.controls.setEnabled(True)
         self.stop.setEnabled(False)
         self.attention_only.setEnabled(bool(self.rows))
-        self.open_report.setEnabled(report_path is not None)
-        self.open_folder.setEnabled(report_path is not None)
+        self.open_report.setEnabled(self.report_path is not None)
+        self.report_status.setText(
+            'Отчёт доступен' if self.report_path is not None else 'Отчёт недоступен'
+        )
+        self.open_folder.setEnabled(
+            self.export_destination is not None
+            and os.path.isdir(self.export_destination)
+        )
+        self.summary.setText(
+            'По полученным результатам · ' + self.summary.text()
+            if self.rows
+            else 'Нет подтверждённых результатов.'
+        )
         self.update_start()
         self.busy_changed.emit(False)
 
@@ -324,13 +349,19 @@ class ExportPage(QWidget):
     @Slot()
     def show_report(self) -> None:
         if self.report_path is not None:
-            self.open_path(self.report_path)
+            available = os.path.isfile(self.report_path)
+            if not available:
+                self.open_report.setEnabled(False)
+                self.report_status.setText('Отчёт недоступен')
+            self.open_path(self.report_path, available=available)
 
     @Slot()
     def show_folder(self) -> None:
-        if self.report_path is not None:
-            self.open_path(self.report_path.parent)
+        if self.export_destination is not None:
+            available = os.path.isdir(self.export_destination)
+            self.open_folder.setEnabled(available)
+            self.open_path(self.export_destination, available=available)
 
-    def open_path(self, path: Path) -> None:
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+    def open_path(self, path: Path, *, available: bool) -> None:
+        if not available or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
             self.message.setText(f'Не удалось открыть: {path}')
