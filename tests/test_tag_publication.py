@@ -751,10 +751,8 @@ def stop_worker(root: Path, point: str) -> None:
             from tests.test_pipeline_utils import admit
 
             def ask(question: Question, _stop: Event) -> Answer:
-                if question.kind == 'mismatch_review':
-                    return Answer(('e',))
-                assert question.kind == 'truncated_tag_confirm'
-                return Answer('y')
+                assert question.kind == 'mismatch_review'
+                return Answer(('e',))
 
             ctx = SessionContext(
                 False, False, deep=True, target_dir=root, recovery=store

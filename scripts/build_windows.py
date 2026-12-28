@@ -39,6 +39,8 @@ def main() -> None:
             str(icon),
             '--add-data',
             f'{icon}:assets',
+            '--add-data',
+            f'{icon.parent / "icons"}:assets/icons',
             '--name',
             'clean_music',
             '--distpath',

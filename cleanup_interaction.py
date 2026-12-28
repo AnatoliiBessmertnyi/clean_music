@@ -94,6 +94,10 @@ class CleanupInteractor:
         self.ui.display_error(message)
 
 
+def has_question_handler(interactor: UserInteractor) -> bool:
+    return isinstance(interactor, CleanupInteractor) and interactor.ask is not None
+
+
 def ask_cleanup(
     interactor: UserInteractor,
     message: str,
@@ -148,6 +152,7 @@ def review_cleanup(
     kind: str = 'mismatch_review',
     title: str | None = None,
 ) -> dict[int, str]:
+    """Return accepted actions from a structured review or choices from the CLI."""
     selected: dict[int, str] = {}
     if isinstance(interactor, CleanupInteractor) and interactor.ask is not None:
         interactor.check_cancelled()

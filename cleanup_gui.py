@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from html import escape
 from pathlib import Path
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QAbstractItemView,
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -54,6 +56,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
 from cleanup_interaction import Answer, Question, StageEvent
 from cleanup_runner import CleanupResult, run_cleanup
 from export_gui import ExportPage
+from gui_icons import gui_icon
 from preview_results import PreviewRow, preview_rows
 from report_events import Operation
 from run_report import FileChange
@@ -63,7 +66,7 @@ PHASES = {
     'directory_check': 'Проверка папки',
     'scan': 'Сканирование',
     'processing': 'Обработка',
-    'verification': 'Сверка',
+    'verification': 'Итоговая сверка',
 }
 OPERATION_NAMES = {
     'rename': 'Переименование',
@@ -73,6 +76,20 @@ OPERATION_NAMES = {
     'scan': 'Сканирование',
     'selection': 'Выбор файлов',
 }
+RESULT_ICONS = {
+    'успех': 'success',
+    'пропуск': 'skip',
+    'конфликт': 'warning',
+    'неопределённость': 'warning',
+    'отказ': 'error',
+    'блокировка': 'error',
+    'ошибка проверки': 'error',
+    'ошибка проверки: файловый объект заменён': 'error',
+    'результат удаления неопределён': 'warning',
+    'отсутствует после запуска (удаление не подтверждено)': 'warning',
+    'нет исходного снимка': 'warning',
+}
+ATTENTION_STATUSES = RESULT_ICONS.keys() - {'успех'}
 type ResultRow = PreviewRow | FileChange | Operation
 STYLESHEET = """
 QWidget { background: #1c1e21; color: #f0f0f1; font-size: 15px; }
@@ -140,7 +157,7 @@ class PreviewTable(QAbstractTableModel):
         self,
         index: QModelIndex | QPersistentModelIndex,
         role: int = Qt.ItemDataRole.DisplayRole,
-    ) -> str | QColor | None:
+    ) -> str | QColor | QIcon | None:
         if not index.isValid():
             return None
         row = self.rows[index.row()]
@@ -148,6 +165,14 @@ class PreviewTable(QAbstractTableModel):
         status = row.result if isinstance(row, Operation) else row.status
         if role == Qt.ItemDataRole.DisplayRole:
             return path.name if index.column() == 0 else status
+        if role == Qt.ItemDataRole.DecorationRole and index.column() == 1:
+            if isinstance(row, PreviewRow):
+                if row.conflict:
+                    return gui_icon('warning')
+                if row.skipped:
+                    return gui_icon('skip')
+            elif icon := RESULT_ICONS.get(status):
+                return gui_icon(icon)
         if role == Qt.ItemDataRole.ToolTipRole:
             if index.column() == 0:
                 return str(path)
@@ -177,15 +202,10 @@ class PreviewDialog(QDialog):
         )
         self.resize(640, 380)
         layout = QVBoxLayout(self)
-        if question.kind == 'mismatch_review_confirm':
-            summary = QPlainTextEdit(question.message.strip())
-            summary.setReadOnly(True)
-            layout.addWidget(summary)
-        else:
-            message = QLabel(question.message.strip())
-            message.setTextFormat(Qt.TextFormat.PlainText)
-            message.setWordWrap(True)
-            layout.addWidget(message)
+        message = QLabel(question.message.strip())
+        message.setTextFormat(Qt.TextFormat.PlainText)
+        message.setWordWrap(True)
+        layout.addWidget(message)
         if question.paths:
             paths = QPlainTextEdit('\n'.join(path.name for path in question.paths))
             paths.setReadOnly(True)
@@ -194,8 +214,14 @@ class PreviewDialog(QDialog):
         self.options = QListWidget()
         self.entry = QLineEdit(question.default)
         self.review_actions: list[QComboBox] = []
+        buttons = QDialogButtonBox()
+        proceed = buttons.addButton(
+            'Продолжить', QDialogButtonBox.ButtonRole.AcceptRole
+        )
+        stop = buttons.addButton('Остановить', QDialogButtonBox.ButtonRole.RejectRole)
         if question.input_kind == 'review':
-            self._show_review(layout)
+            stop.setIcon(gui_icon('stop'))
+            self._show_review(layout, proceed, dry_run=dry_run)
         elif question.input_kind == 'text':
             layout.addWidget(self.entry)
             self.entry.setFocus()
@@ -213,14 +239,13 @@ class PreviewDialog(QDialog):
                 self.options.setCurrentRow(0)
             layout.addWidget(self.options)
             self.options.setFocus()
-        buttons = QDialogButtonBox()
-        buttons.addButton('Продолжить', QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton('Остановить', QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-    def _show_review(self, layout: QVBoxLayout) -> None:
+    def _show_review(
+        self, layout: QVBoxLayout, proceed: QPushButton, *, dry_run: bool
+    ) -> None:
         self.resize(960, 520)
         lookup = self.question.lookup
         columns = ['Файл', 'Теги и ограничения', 'Действие']
@@ -229,12 +254,13 @@ class PreviewDialog(QDialog):
         table = QTableWidget(len(self.question.rows), len(columns))
         table.setHorizontalHeaderLabels(columns)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().hide()
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         search_cells: dict[int, QTableWidgetItem] = {}
         for index, row in enumerate(self.question.rows):
             for column, value in enumerate((row.path.name, row.description)):
                 cell = QTableWidgetItem(value)
-                cell.setToolTip(value)
+                cell.setToolTip(str(row.path) if column == 0 else value)
                 table.setItem(index, column, cell)
             action = QComboBox()
             action.addItem('Пропустить', 'n')
@@ -252,17 +278,52 @@ class PreviewDialog(QDialog):
                 search_cells[index] = check
         table.resizeRowsToContents()
         layout.addWidget(table)
+        layout.addWidget(QLabel('Выбранные правки'))
+        summary = QPlainTextEdit()
+        summary.setReadOnly(True)
+        summary.setPlaceholderText('Все строки пропускаются.')
+        layout.addWidget(summary)
+
+        def update_selection() -> None:
+            changes = [
+                f'{row.path}\n{action.currentText()}'
+                for row, action in zip(
+                    self.question.rows, self.review_actions, strict=True
+                )
+                if action.currentData() != 'n'
+            ]
+            summary.setPlainText('\n\n'.join(changes))
+            if self.question.kind != 'mismatch_review':
+                proceed.setIcon(gui_icon('skip'))
+            elif changes:
+                proceed.setText(
+                    f'Учесть в прогнозе ({len(changes)})'
+                    if dry_run
+                    else f'Применить {len(changes)} правок'
+                )
+                proceed.setIcon(gui_icon('preview-light' if dry_run else 'success'))
+            else:
+                proceed.setText(
+                    'Продолжить прогноз без правок'
+                    if dry_run
+                    else 'Продолжить без правок'
+                )
+                proceed.setIcon(gui_icon('skip'))
+
+        for action in self.review_actions:
+            action.currentIndexChanged.connect(update_selection)
+        update_selection()
         if lookup is None:
             return
 
         details = QPlainTextEdit()
         details.setReadOnly(True)
-        details.setPlaceholderText('Выберите строку, чтобы увидеть найденные записи.')
+        details.setPlaceholderText('Выберите строку, чтобы увидеть подробности поиска.')
         layout.addWidget(details)
         controls = QHBoxLayout()
-        select_all = QPushButton('Отметить доступные')
-        search = QPushButton('Найти данные для выбранных')
-        stop = QPushButton('Остановить поиск')
+        select_all = QPushButton(gui_icon('select-all'), 'Отметить доступные')
+        search = QPushButton(gui_icon('search'), 'Найти данные для выбранных')
+        stop = QPushButton(gui_icon('stop'), 'Остановить поиск')
         stop.setEnabled(False)
         for button in (select_all, search, stop):
             button.setAutoDefault(False)
@@ -272,7 +333,25 @@ class PreviewDialog(QDialog):
         def show_details() -> None:
             row = table.currentRow()
             result = lookup.results.get(row)
-            details.setPlainText(result.message if result else '')
+            cell = search_cells.get(row)
+            status = cell.text() if cell and cell.text() != 'Выбрать' else ''
+            details.setPlainText(result.message if result else status)
+
+        def selected_rows() -> tuple[int, ...]:
+            return tuple(
+                index
+                for index, cell in search_cells.items()
+                if cell.checkState() == Qt.CheckState.Checked
+                and index not in lookup.results
+            )
+
+        def update_search_controls() -> None:
+            busy = bool(lookup.pending)
+            search.setEnabled(not busy and bool(selected_rows()))
+            select_all.setEnabled(
+                not busy and search_cells.keys() != lookup.results.keys()
+            )
+            stop.setEnabled(busy)
 
         def select_available() -> None:
             for index, cell in search_cells.items():
@@ -280,12 +359,7 @@ class PreviewDialog(QDialog):
                     cell.setCheckState(Qt.CheckState.Checked)
 
         def launch() -> None:
-            selected = tuple(
-                index
-                for index, cell in search_cells.items()
-                if cell.checkState() == Qt.CheckState.Checked
-                and index not in lookup.results
-            )
+            selected = selected_rows()
             if not selected:
                 return
             count = lookup.planned_requests(selected)
@@ -303,30 +377,41 @@ class PreviewDialog(QDialog):
             ):
                 return
             if lookup.start(selected):
-                search.setEnabled(False)
-                stop.setEnabled(True)
                 for index in selected:
                     search_cells[index].setText('В очереди')
+                update_search_controls()
+                show_details()
 
         def refresh() -> None:
-            for index in lookup.poll():
+            changed = lookup.poll()
+            for index in changed:
                 cell = search_cells[index]
                 if index in lookup.results:
                     result = lookup.results[index]
-                    cell.setText('Результат')
+                    # The catalog returns these fixed messages for single outcomes.
+                    status = {
+                        'Совпадений нет': 'Совпадений нет',
+                        'Истекли 3 секунды ожидания': 'Ошибка поиска',
+                        'Каталог недоступен или вернул ошибку': 'Ошибка поиска',
+                    }.get(result.message, 'Найдены варианты')
+                    cell.setText(status)
                     cell.setToolTip(result.message)
                     cell.setCheckState(Qt.CheckState.Unchecked)
+                    cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                     action = self.review_actions[index]
-                    for number, (artist, title) in enumerate(result.values, 1):
-                        action.addItem(
-                            f'Заполнить пустые теги: {artist} — {title}', f'c{number}'
+                    row = self.question.rows[index]
+                    for identifier, label in row.with_lookup(lookup, index).actions[
+                        len(row.actions) :
+                    ]:
+                        action.addItem(label, identifier)
+                        action.setItemData(
+                            action.count() - 1, label, Qt.ItemDataRole.ToolTipRole
                         )
                 else:
                     cell.setText('Поиск остановлен')
-            if not lookup.pending:
-                search.setEnabled(True)
-                stop.setEnabled(False)
-            if table.currentRow() in lookup.results and not details.toPlainText():
+            if changed:
+                update_search_controls()
+            if table.currentRow() in changed:
                 show_details()
 
         timer = QTimer(self)
@@ -336,7 +421,9 @@ class PreviewDialog(QDialog):
         search.clicked.connect(launch)
         stop.clicked.connect(lookup.stop)
         table.currentCellChanged.connect(show_details)
+        table.itemChanged.connect(update_search_controls)
         self.finished.connect(lookup.stop)
+        update_search_controls()
 
     def answer(self) -> Answer:
         if self.question.input_kind == 'review':
@@ -405,11 +492,21 @@ class PreviewWorker:
                 ask=self.ask,
                 on_event=self.observe,
             )
-            if dry_run:
-                rows.extend(preview_rows(result.changes, self.operations))
         except Exception as exc:
             self.display_error(str(exc) or type(exc).__name__)
-        if not dry_run:
+        if dry_run:
+            changes = result.changes if result else ()
+            rows.extend(preview_rows(changes, self.operations))
+            covered = {os.path.normcase(change.path) for change in changes}
+            rows.extend(
+                operation
+                for operation in self.operations
+                if not any(
+                    os.path.normcase(path) in covered
+                    for path in operation.originals or (operation.path,)
+                )
+            )
+        else:
             rows.extend(
                 operation for operation in self.operations if not operation.proposed
             )
@@ -457,7 +554,7 @@ class PreviewWindow(QMainWindow):
         self.directory.setReadOnly(True)
         self.directory.setPlaceholderText('Выберите локальную папку NTFS')
         controls.addWidget(self.directory, 1)
-        choose = QPushButton('Выбрать…')
+        choose = QPushButton(gui_icon('folder'), 'Выбрать…')
         choose.clicked.connect(self.choose_directory)
         controls.addWidget(choose)
         controls.addWidget(QLabel('Режим'))
@@ -468,24 +565,45 @@ class PreviewWindow(QMainWindow):
             self.modes.addButton(button)
             controls.addWidget(button)
         self.safe.setChecked(True)
-        self.preview = QPushButton('Предпросмотр (dry-run)')
+        self.mode_description = QLabel()
+        self.mode_description.setWordWrap(True)
+        self.safe.toggled.connect(self.describe_mode)
+        self.describe_mode(self.safe.isChecked())
+        self.directory.textChanged.connect(self.update_apply)
+        layout.addWidget(self.controls)
+        layout.addWidget(self.mode_description)
+
+        actions = QHBoxLayout()
+        preview_description = QLabel(
+            'Предпросмотр покажет возможные изменения и сохранит отчёт '
+            'без записи в коллекцию.'
+        )
+        preview_description.setWordWrap(True)
+        actions.addWidget(preview_description, 1)
+        self.preview = QPushButton(gui_icon('preview'), 'Предпросмотр')
         self.preview.setObjectName('preview')
         self.preview.setEnabled(False)
         self.preview.clicked.connect(self.start_preview)
-        controls.addWidget(self.preview)
-        self.directory.textChanged.connect(self.update_apply)
-        layout.addWidget(self.controls)
+        actions.addWidget(self.preview)
+        self.apply = QPushButton(gui_icon('clean'), 'Запустить очистку…')
+        self.apply.setEnabled(False)
+        self.apply.clicked.connect(self.start_apply)
+        actions.addWidget(self.apply)
+        layout.addLayout(actions)
 
         self.heading = QLabel('Очистка коллекции')
         self.heading.setObjectName('heading')
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.report_status = QLabel()
         self.phases = QLabel()
         self.phases.setObjectName('phases')
+        self.phases.setTextFormat(Qt.TextFormat.RichText)
+        self.phases.setWordWrap(True)
         self.stage = QLabel()
         self.stage.setWordWrap(True)
         for section_widgets in (
-            (self.heading, self.summary),
+            (self.heading, self.summary, self.report_status),
             (self.phases, self.stage),
         ):
             line = QFrame()
@@ -494,6 +612,12 @@ class PreviewWindow(QMainWindow):
             for widget in section_widgets:
                 layout.addWidget(widget)
         self.show_phase('')
+
+        self.attention_only = QCheckBox('Только требующие внимания')
+        self.attention_only.setIcon(gui_icon('filter'))
+        self.attention_only.setEnabled(False)
+        self.attention_only.toggled.connect(self.filter_results)
+        layout.addWidget(self.attention_only)
 
         splitter = QSplitter()
         self.table = QTableView()
@@ -526,19 +650,15 @@ class PreviewWindow(QMainWindow):
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         footer.addWidget(self.message, 1)
-        self.open_report = QPushButton('Открыть отчёт')
+        self.open_report = QPushButton(gui_icon('report'), 'Открыть отчёт')
         self.open_report.setEnabled(False)
         self.open_report.clicked.connect(self.show_report)
         footer.addWidget(self.open_report)
-        self.save_report = QPushButton('Сохранить копию…')
+        self.save_report = QPushButton(gui_icon('copy'), 'Сохранить копию…')
         self.save_report.setEnabled(False)
         self.save_report.clicked.connect(self.copy_report)
         footer.addWidget(self.save_report)
-        self.apply = QPushButton('Очистить…')
-        self.apply.setEnabled(False)
-        self.apply.clicked.connect(self.start_apply)
-        footer.addWidget(self.apply)
-        self.stop = QPushButton('Остановить')
+        self.stop = QPushButton(gui_icon('stop'), 'Остановить')
         self.stop.setEnabled(False)
         self.stop.clicked.connect(self.cancel_run)
         footer.addWidget(self.stop)
@@ -571,6 +691,15 @@ class PreviewWindow(QMainWindow):
         mode: Mode = 'safe' if self.safe.isChecked() else 'deep'
         return self.directory.text(), mode
 
+    @Slot(bool)
+    def describe_mode(self, safe: bool) -> None:
+        self.mode_description.setText(
+            'Safe может исправить имена файлов и теги. Точные копии сохраняются.'
+            if safe
+            else 'Deep может исправить имена файлов и теги, разобрать спорные '
+            'случаи и удалить подтверждённые точные копии.'
+        )
+
     @Slot()
     def update_apply(self) -> None:
         available = (
@@ -586,20 +715,30 @@ class PreviewWindow(QMainWindow):
         if not self.apply.isEnabled():
             return
         directory, mode = self.selection()
-        if (
-            mode == 'deep'
-            and QMessageBox.warning(
-                self,
-                'Подтверждение Deep',
-                f'Запустить Deep в папке «{directory}»? Этот запуск может изменить файлы '
-                'и удалить точные копии.',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel,
-            )
-            != QMessageBox.StandardButton.Yes
-        ):
+        if mode == 'deep' and not self.confirm_deep(directory):
             return
         self.start_run(dry_run=False)
+
+    def confirm_deep(self, directory: str) -> bool:
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle('Подтверждение Deep')
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(
+            f'Папка коллекции: {directory}\n\n'
+            'Deep может переименовать файлы, записать теги и удалить '
+            'подтверждённые точные копии.'
+        )
+        dialog.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
+        )
+        dialog.button(QMessageBox.StandardButton.Yes).setText('Запустить Deep')
+        dialog.button(QMessageBox.StandardButton.Cancel).setText('Отмена')
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.setEscapeButton(QMessageBox.StandardButton.Cancel)
+        confirmed = bool(dialog.exec() == QMessageBox.StandardButton.Yes)
+        dialog.deleteLater()
+        return confirmed
 
     def start_run(self, *, dry_run: bool) -> None:
         directory, mode = self.selection()
@@ -618,11 +757,14 @@ class PreviewWindow(QMainWindow):
         self.save_report.setEnabled(False)
         self.report_path = None
         self.model.replace_rows([])
+        self.attention_only.setEnabled(False)
+        self.attention_only.setChecked(False)
         self.details.clear()
         self.heading.setText(
             'Предпросмотр выполняется' if dry_run else 'Очистка выполняется'
         )
         self.summary.clear()
+        self.report_status.clear()
         self.message.clear()
         self.message.setToolTip('')
         self.show_phase('Проверка папки')
@@ -633,7 +775,7 @@ class PreviewWindow(QMainWindow):
     def show_phase(self, active: str) -> None:
         phases = (*PHASES.values(), 'Предпросмотр' if self.dry_run else 'Итог')
         self.phases.setText(
-            ' &nbsp; → &nbsp; '.join(
+            ' → '.join(
                 f'<span style="color: #ffc455">● {phase}</span>'
                 if phase == active
                 else phase
@@ -643,10 +785,12 @@ class PreviewWindow(QMainWindow):
 
     @Slot(object)
     def show_progress(self, event: StageEvent) -> None:
+        if not self.running:
+            return
         if event.state == 'completed' and event.index and event.total:
             self.completed_stages = event.index
             self.total_stages = event.total
-        if event.state != 'started':
+        if event.state != 'started' or self.cancellation.is_set():
             return
         self.show_phase(PHASES.get(event.phase, event.phase))
         self.stage.setText(
@@ -655,13 +799,17 @@ class PreviewWindow(QMainWindow):
 
     @Slot(object, object)
     def show_question(self, question: Question, replies: Queue[Answer | None]) -> None:
-        if self.cancellation.is_set():
+        if not self.running or self.cancellation.is_set():
             replies.put_nowait(None)
             return
         dialog = PreviewDialog(question, self, dry_run=self.dry_run)
+        stage = self.stage.text()
+        self.stage.setText('Ожидаем вашего решения в открытом диалоге…')
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         if not accepted:
             self.cancel_run()
+        elif self.running and not self.cancellation.is_set():
+            self.stage.setText(stage)
         replies.put_nowait(dialog.answer() if accepted else None)
         dialog.deleteLater()
 
@@ -672,7 +820,7 @@ class PreviewWindow(QMainWindow):
         self.cancellation.set()
         self.stop.setEnabled(False)
         self.heading.setText('Останавливается')
-        self.message.setText('Ожидание безопасной остановки и итоговой сверки…')
+        self.stage.setText('Запрос принят. Ожидаем безопасной остановки…')
 
     @Slot(object, object, str)
     def finish_run(
@@ -682,9 +830,13 @@ class PreviewWindow(QMainWindow):
         self.tabs.setTabEnabled(1, True)
         self.controls.setEnabled(True)
         self.stop.setEnabled(False)
-        self.report_path = result.report_path if result else None
+        path = result.report_path if result else None
+        self.report_path = path if path is not None and os.path.isfile(path) else None
         self.open_report.setEnabled(self.report_path is not None)
         self.save_report.setEnabled(self.report_path is not None)
+        self.report_status.setText(
+            'Отчёт доступен' if self.report_path is not None else 'Отчёт недоступен'
+        )
         status = result.status if result else 'failed'
         self.update_apply()
         self.heading.setText(
@@ -696,7 +848,9 @@ class PreviewWindow(QMainWindow):
                 if self.dry_run
                 else 'Очистка отменена',
                 'failed': 'Сбой предпросмотра' if self.dry_run else 'Сбой очистки',
-                'report_unavailable': 'Отчёт недоступен',
+                'report_unavailable': 'Предпросмотр не начат'
+                if self.dry_run
+                else 'Очистка не начата',
             }[status]
         )
         if not self.dry_run:
@@ -709,7 +863,8 @@ class PreviewWindow(QMainWindow):
             )
         else:
             self.stage.clear()
-        if self.dry_run and (rows or status == 'completed'):
+        verified = result is not None and result.verification_complete
+        if self.dry_run:
             previews = [row for row in rows if isinstance(row, PreviewRow)]
             self.summary.setText(
                 f'Проверено: {len(previews)}   ·   С предложениями: {sum(row.proposed for row in previews)}'
@@ -717,19 +872,31 @@ class PreviewWindow(QMainWindow):
                 f'   ·   Конфликты: {sum(row.conflict for row in previews)}'
                 f'   ·   Пропуски: {sum(row.skipped for row in previews)}'
             )
+            observed = len(rows) - len(previews)
+            if observed:
+                self.summary.setText(
+                    self.summary.text() + f'   ·   Записей без сверки: {observed}'
+                )
         report_message = ''
         if self.dry_run:
             report_message = 'Прогноз не записывает изменения в коллекцию.'
-            if result and result.report_path and not result.verification_complete:
-                report_message += ' Сверка неполна.'
         else:
             operations = [row for row in rows if isinstance(row, Operation)]
             self.summary.setText(
                 f'Подтверждённые операции: {sum(row.result == "успех" for row in operations)}'
                 f'   ·   Пропуски: {sum(row.result == "пропуск" for row in operations)}'
                 f'   ·   Конфликты и отказы: {sum(row.result in ("конфликт", "отказ", "блокировка", "неопределённость") for row in operations)}'
-                f'   ·   Сверка: {"полная" if result and result.verification_complete else "неполная"}'
             )
+        verification = (
+            'Сверка: полная'
+            if verified
+            else (
+                'Сверка: неполная. Показаны доступные результаты.'
+                if rows
+                else 'Сверка: нет подтверждённых данных.'
+            )
+        )
+        self.summary.setText(self.summary.text() + '\n' + verification)
         if errors:
             self.message.setToolTip(errors)
             report_message += '\n' + errors.splitlines()[0]
@@ -737,8 +904,32 @@ class PreviewWindow(QMainWindow):
             self.message.setToolTip('')
         self.message.setText(report_message)
         self.model.replace_rows(rows)
-        if rows:
-            self.table.selectRow(0)
+        self.attention_only.setEnabled(bool(rows))
+        self.filter_results(self.attention_only.isChecked())
+
+    @Slot(bool)
+    def filter_results(self, attention_only: bool) -> None:
+        first_visible = QModelIndex()
+        for index, row in enumerate(self.model.rows):
+            if isinstance(row, PreviewRow):
+                needs_attention = row.conflict or row.skipped
+            else:
+                status = row.result if isinstance(row, Operation) else row.status
+                needs_attention = status in ATTENTION_STATUSES
+            hidden = attention_only and not needs_attention
+            self.table.setRowHidden(index, hidden)
+            if not hidden and not first_visible.isValid():
+                first_visible = self.model.index(index, 0)
+        self.details.setPlaceholderText(
+            'Нет результатов, требующих внимания'
+            if attention_only and not first_visible.isValid()
+            else 'Выберите файл, чтобы увидеть подробности'
+        )
+        current = self.table.currentIndex()
+        if not current.isValid() or self.table.isRowHidden(current.row()):
+            self.table.setCurrentIndex(first_visible)
+            if not first_visible.isValid():
+                self.details.clear()
 
     @Slot(QModelIndex)
     def show_details(self, index: QModelIndex) -> None:
@@ -747,6 +938,25 @@ class PreviewWindow(QMainWindow):
             return
         row = self.model.rows[index.row()]
         if isinstance(row, Operation):
+            tags_written = (
+                not row.proposed
+                and row.kind == 'rename'
+                and row.result in ATTENTION_STATUSES
+                and any(
+                    isinstance(operation, Operation)
+                    and operation.kind == 'tags'
+                    and operation.result == 'успех'
+                    and not operation.proposed
+                    and (
+                        (
+                            row.identity is not None
+                            and row.identity == operation.identity
+                        )
+                        or not set(row.originals).isdisjoint(operation.originals)
+                    )
+                    for operation in self.model.rows
+                )
+            )
             operation_details = (
                 OPERATION_NAMES.get(row.kind, row.kind),
                 row.result,
@@ -756,6 +966,7 @@ class PreviewWindow(QMainWindow):
                 row.reason,
                 f'Исполнитель: {row.artist}' if row.artist is not None else '',
                 f'Название: {row.title}' if row.title is not None else '',
+                'Для этого файла теги записаны.' if tags_written else '',
             )
             self.details.setHtml(
                 ''.join(
@@ -797,10 +1008,17 @@ class PreviewWindow(QMainWindow):
 
     @Slot()
     def show_report(self) -> None:
-        if self.report_path and not QDesktopServices.openUrl(
-            QUrl.fromLocalFile(str(self.report_path))
-        ):
-            self.message.setText(f'Не удалось открыть отчёт: {self.report_path}')
+        if self.report_path is None:
+            return
+        path = self.report_path
+        available = os.path.isfile(path)
+        if not available:
+            self.report_path = None
+            self.open_report.setEnabled(False)
+            self.save_report.setEnabled(False)
+            self.report_status.setText('Отчёт недоступен')
+        if not available or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.message.setText(f'Не удалось открыть отчёт: {path}')
 
     @Slot()
     def copy_report(self) -> None:
