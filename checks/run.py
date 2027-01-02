@@ -60,12 +60,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description='Запуск локальных проверок clean_music.',
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         '--release',
         action='store_true',
         help='Запустить pytest с -rs и проверкой покрытия >= 80%%.',
     )
-    parser.add_argument(
+    mode.add_argument(
         '--no-tests',
         action='store_true',
         help='Пропустить pytest и выполнить только статические проверки.',
