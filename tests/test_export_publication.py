@@ -138,6 +138,14 @@ def test_junctions_and_hardlinks(roots: tuple[Path, Path]) -> None:
     assert _digest(file) == before
 
 
+def _normalize_link_target(path: Path) -> Path:
+    text = str(path)
+    for prefix in ('\\\\?\\', '//?/'):
+        if text.startswith(prefix):
+            return Path(text.removeprefix(prefix))
+    return path
+
+
 def test_symlinks_and_dangling_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -160,10 +168,13 @@ def test_symlinks_and_dangling_target(
     destination.mkdir()
     target = destination / original.name
     target.symlink_to(missing)
+    expected_link = target.readlink()
     before = _digest(original)
     with pytest.raises(export.ExportConflictError):
         export.publish_export_mp3(source, destination, Path(original.name))
-    assert target.is_symlink() and target.readlink() == missing
+    assert target.is_symlink()
+    assert target.readlink() == expected_link
+    assert _normalize_link_target(target.readlink()) == missing
     assert _digest(original) == before
 
 

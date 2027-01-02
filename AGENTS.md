@@ -1,198 +1,206 @@
-# Инструкции для агента
+# AGENTS.md — clean_music (Fonotakt)
 
-## Проект и источники информации
+## Project overview
 
-clean_music — Python CLI для обслуживания музыкальной коллекции.
-Стек: Python >=3.13, Mutagen, pytest, Ruff, mypy.
+Music library maintenance tool with a Python CLI and a Windows PySide6 GUI.
+Cleans filenames, synchronizes and updates audio tags, detects exact duplicates,
+and exports loudness-normalized MP3 copies for USB playback.
 
-- [README.md](README.md) описывает запуск и фактические ограничения.
-- [docs/architecture.md](docs/architecture.md) разделяет реализованное,
-  согласованные будущие решения и открытые вопросы.
-- [docs/roadmap.md](docs/roadmap.md) задаёт приоритеты, последовательность развития
-  и зависимости этапов; не заменяет scope и критерии отдельных Issues.
-- `pyproject.toml` задаёт зависимости и настройки проверок; не дублируй их в документах.
-- GitHub Issue — предпочтительный источник scope и критериев готовности отдельной
-  задачи. До его оформления допустимо явно согласованное описание владельца.
-- Перед работой изучи соответствующие код, тесты и требования. При противоречии
-  между ними и согласованным решением сообщи владельцу до зависимых изменений.
-- Сохраняй pipeline и принятый стиль. Изменяй архитектуру только по согласованному
-  решению. Не добавляй абстракции, паттерны и зависимости без практической пользы.
+- **Stack:** Python >= 3.13, Mutagen, PySide6-Essentials (Windows), Rich, pytest, pytest-cov, Ruff, mypy, `uv`
+- **Primary environment:** Windows (PowerShell 5.1)
+- **Optional release check environment:** WSL (`scripts/check.sh`)
+- **Current tasks:** `gh issue list`
 
-## Общение, автономность и сессии
+## Language & communication
 
-- Общайся по-русски, кратко и по существу. Не скрывай ошибки и ограничения проверок.
-- После согласования выполняй задачу самостоятельно; не запрашивай повторное
-  разрешение на уже согласованные действия. Вопросы нужны при существенной
-  неоднозначности, выходе за scope или недостатке разрешений.
-- Согласованные цели и ограничения могут разрешать исследование, локальные решения,
-  правки документов и полный цикл Issue — ветка — коммиты — push — PR без отдельных
-  подтверждений каждого шага. При изменении архитектурных принципов или существенном
-  риске для пользовательских данных останови зависимую работу и объясни проблему.
-- Одна задача — одна основная сессия. Переход к другой задаче или смена направления
-  возможны только по прямому указанию владельца. Не начинай backlog самостоятельно
-  и не выполняй несколько независимых задач разработки параллельно.
-- Не завершай сессию только из-за продолжительности. При необходимости продолжения
-  подготовь handoff: цель, Issue, scope, решения, изменения, проверки, ветка,
-  состояние Git и следующие шаги. В новой сессии сверь их с репозиторием и Issue.
-- В многосессионной работе роли, порядок передачи и права тестировщика задаёт
-  `docs/architect.md`. Исполняй только поручения своей роли и передавай результат
-  управляющей сессии в установленном там формате.
-- Используй доступные средства оценки контекста честно; не выдавай предположение
-  за результат `/status`. Не выполняй `/compact` без необходимости. Перед сжатием
-  или сменой сессии сохрани краткую контрольную точку в чате; файл — только если
-  это разрешено scope.
-- Перед новой задачей сверь актуальное состояние репозитория по рабочему циклу.
-  Используй уже выполненный анализ, если нет причин его пересматривать. Конкретные
-  замечания ревьюера исправляй точечно, без повторного полного аудита.
-- Читай релевантные участки, ограничивай вывод и не повторяй проверки без причины.
-  Для долгого прогона дождись завершения и прочитай итоговую сводку один раз.
-  При объёмной диагностике сохрани полный вывод во временный лог, чтобы при ошибке
-  прочитать нужный фрагмент без повторного запуска.
-  Запрашивай у Git и GitHub только нужные сведения. Для сверки PR после push
-  достаточно SHA, базовой ветки и состояния PR.
-  Не заявляй точный расход или остаток квоты без данных; о заведомо большом объёме
-  обращений предупреди владельца.
+- Communicate with the owner in **Russian**: concise, direct, honest about errors and check limits.
+- Write commit messages, GitHub Issue titles/bodies, and PR descriptions in **Russian**.
+- Keep `AGENTS.md` in **English**.
 
-## Аудит и проектирование
+## How to run & check
 
-- По запросу владельца анализируй надёжность, безопасность, тесты, технический долг,
-  производительность, архитектуру и пользовательский опыт.
-- По умолчанию это read-only работа: не изменяй файлы, настройки и Git state,
-  не создавай Issues, ветки, коммиты и PR без отдельного разрешения.
-- Разделяй подтверждённые дефекты, риски и предложения. При необходимости предложи
-  приоритетные направления развития, но не переходи к реализации автоматически.
-- Результат — отчёт и передача владельцу для обсуждения. Создание PR не требуется.
+Use `uv run` (or `& $uv` if installed via bootstrap at `%LOCALAPPDATA%\clean_music\uv-bootstrap\bin\uv.exe`).
+Set `$env:UV_PROJECT_ENVIRONMENT = "$env:LOCALAPPDATA\clean_music\.venv"` as documented in [README.md](README.md).
 
-## Согласование реализации
+```powershell
+# Run CLI (preview / interactive)
+uv run python main.py --dry-run
+uv run python main.py
 
-До изменений представь и согласуй план и scope: проблема и результат, решение,
-компоненты, риски, необходимые архитектурные изменения, проверки, критерии готовности
-и предполагаемый объём. Форма может быть краткой. Явно согласованное описание
-владельца может служить таким планом; повторное согласование не требуется.
+# Run Windows GUI
+uv run python cleanup_gui.py
 
-Внутри плана самостоятельно выбирай локальные решения, вспомогательные функции
-и тесты. Небольшой связанный дефект исправляй только если это необходимо для задачи
-и входит в scope. Не включай посторонние исправления и массовое форматирование.
+# Feature checks: ruff check, ruff format --check, mypy, filesize, pytest -q
+uv run python checks/run.py
 
-Если они ещё не разрешены планом, предварительно согласовывай:
+# Release gate checks: same + pytest -rs with --cov-fail-under=80
+uv run python checks/run.py --release
 
-- изменение архитектуры, крупный рефакторинг, публичный API или CLI;
-- поведение, затрагивающее пользовательские данные;
-- новые зависимости или обновление версий;
-- постоянные настройки разработки, CI и безопасности;
-- расширение задачи и дополнительные внешние действия.
+# Targeted tests while developing
+uv run pytest tests/test_example.py -q
 
-При существенном изменении плана останови зависимую работу и согласуй корректировку.
-Не меняй настройки безопасности и разрешений Codex самостоятельно.
+# Windows portable build
+uv run python scripts/build_windows.py
+```
 
-## Рабочий цикл реализации
+## Data safety (non-negotiable)
 
-1. Проверь ветку, рабочее дерево и remotes до исследования и повторно перед изменениями.
-2. Изучи требования и согласуй план по правилам выше.
-3. После согласования создай подходящий Issue, если его нет, и отдельную ветку
-   `feature/<имя>` или `fix/<имя>`, если владелец не задал другой порядок.
-4. Реализуй согласованный scope, выполни предкоммитную последовательность из раздела
-   «Среда, проверки и CI», проверь diff и состав staged-файлов.
-5. Создай коммит, отправь рабочую ветку и открой один PR по задаче.
-6. Передай результат владельцу: изменения, проверки, ограничения и ссылка на PR.
+- **Never** run processing on the owner's real music collection, not even with `--dry-run`.
+- Use only synthetic data, test fixtures, temp directories, or a fresh copy of `baseline` from `C:\Dev\clean_music-local-fixtures` (see [docs/local-gui-acceptance.md](docs/local-gui-acceptance.md)).
+- Never delete or overwrite user data without explicit owner permission.
+- Never publish secrets, tokens, keys, or personal file paths/logs.
 
-Одна задача — один рабочий цикл и один PR, если явно не согласован иной порядок.
-Дели крупную реализацию на логические коммиты с тестами соответствующего поведения.
-Согласуй отдельный эксперимент, когда его результат может изменить контракт.
-Проверку и merge выполняет владелец; ожидание merge не входит в работу агента.
-При разрешённом порядке без PR завершением служат согласованный результат,
-проверки и итоговый отчёт. После передачи результата не начинай следующую задачу
-без указания владельца.
+## Environment & agent rules
 
-## Безопасность данных и инструментов
+### Terminal commands (Windows PowerShell 5.1)
 
-- Для локальных файловых проверок Windows-клиента используй синтетическую
-  коллекцию `C:\Dev\clean_music-local-fixtures`. В `README.md` этого каталога
-  описаны состав коллекции, создание отдельной копии для прогона и расположение
-  ответов для эталона и отчётов. Перед запуском создай копию `baseline`.
-  Результаты сверки и границы фикстуры описаны в
-  [отчёте о локальной приёмке](docs/local-gui-acceptance.md).
-- Никогда не запускай обработку реальной музыкальной коллекции, даже с `--dry-run`.
-  Для файловых проверок используй только синтетические данные, тестовые фикстуры
-  и временные каталоги. Перед незнакомыми тестами проверь пути и побочные эффекты.
-- Не удаляй и не перезаписывай пользовательские данные без отдельного явного
-  разрешения. Правила будущего приложения о карантине не разрешают агенту
-  обрабатывать реальную коллекцию.
-- Не публикуй секреты, токены, ключи и содержимое файлов с секретами.
-  Не отправляй пользовательские файлы во внешние сервисы без разрешения.
-- Не устанавливай и не подключай инструменты ради их наличия. Новые MCP, Skills
-  и интеграции предварительно согласовывай, объяснив пользу, риски и альтернативы.
-  Применимые Skills используй согласно правилам среды, в пределах разрешений задачи.
-- Не используй субагентов без отдельного разрешения.
-- Не публикуй сообщения, комментарии и отзывы (включая GitHub review) и не отправляй
-  другие обращения людям через внешние инструменты без явного разрешения.
-  Issue и PR разрешены только в рамках согласованного рабочего цикла
-  или отдельного указания.
-- При недостатке прав используй штатный механизм запроса разрешения; иначе сообщи
-  владельцу. Не обходи ограничения и не расширяй права самостоятельно.
-- Системные инструкции и разрешения среды имеют приоритет; при конфликте сообщи
-  владельцу.
+| Don't | Do | Reason |
+|-------|----|--------|
+| `cmd1 && cmd2` | `cmd1; cmd2` | `&&` is unsupported in PowerShell 5.1 |
+| `... \| tail -20` | `... \| Select-Object -Last 20` | `tail` does not exist in PowerShell |
+| `python -c "...кириллица..."` | Write a temp `.py` file, run, delete | Shell encoding can mangle Cyrillic args |
+| `"gh issue create ..."` (outer quotes) | `gh issue create ...` (no outer quotes) | Outer quotes break `gh` argument parsing |
+| Raw `pytest` dump on first pass | `pytest -q` (or `-v` only when debugging) | Keep output concise and readable |
 
-## Git и коммиты
+### General rules
 
-- Сохраняй незакоммиченные изменения пользователя. Изменения, существовавшие
-  до задачи, нельзя включать в её коммиты без отдельного разрешения.
-- Не изменяй `main` напрямую, не выполняй push в `main` и не делай merge.
-  Явное разрешение владельца на локальное редактирование без ветки и коммита —
-  исключение только для указанных файлов и действий.
-- Не выполняй `reset --hard`, `clean`, принудительный push, удаление веток или
-  переписывание опубликованной истории без отдельного согласования.
-- Не меняй постоянные настройки Git и не используй команды, способные уничтожить
-  или перезаписать незакоммиченные изменения.
-- Добавляй только файлы и фрагменты текущей задачи. Если полный diff уже просмотрен
-  и файлы добавлены целиком, проверь список через `git diff --cached --name-only`,
-  выполни `git diff --cached --check` и сверь рабочее дерево через `git status --short`.
-  Для файла, изменённого после просмотра или добавленного частично, просмотри
-  его staged diff до коммита.
-- Заголовок коммита: `<эмодзи> <тип>: <конкретное описание на русском>`.
-  Он должен быть кратким и отражать основную суть изменения.
-  Типы: ✨ feat, 🐛 fix, ♻️ refactor, 🎯 style, 📝 docs, 🧪 test, 🔧 chore, 👷 ci.
-- Тело коммита необязательно для небольших изменений. Если оно нужно, используй
-  столько предложений, сколько необходимо для понятного объяснения смысла и причины
-  изменения, без жёсткого ограничения их количества. Желательно переносить строки
-  тела примерно на 72 символах. Не превращай тело в подробный перечень файлов
-  и не делай сообщение излишне многословным.
-- Один коммит — одна логически связанная группа изменений.
-  Не выдавай незавершённую работу за готовую;
-  WIP-коммиты — только по явной договорённости.
+- Read relevant code, tests, and requirements before editing; report contradictions to the owner before dependent changes.
+- Preserve pre-existing uncommitted user changes; never stage or commit them without permission.
+- Get explicit approval before: architecture changes, major refactors, public CLI/API changes, behavior affecting user data, new dependencies, persistent CI/security config changes, or scope expansion.
+- Never modify `main` directly, push to `main`, or merge without explicit owner instruction.
+- Never run destructive Git commands (`reset --hard`, `clean`, `--force`, history rewrites, or deleting unrelated branches).
+- Use `gh` CLI for GitHub (`gh issue`, `gh pr`, `gh repo`). Use `gh api` only when no native command exists.
+- **Pre-commit Ruff:** run `ruff check --fix` and `ruff format` on the changed files **before** committing so you do not need follow-up fix commits. Do not run global `ruff check --fix .` or `ruff format .` over unrelated dirty files. Keep `unsafe-fixes = false` and `unfixable = ["T20"]` in [pyproject.toml](pyproject.toml).
 
-## Среда, проверки и CI
+## Git workflow
 
-### Проверки перед слиянием
+### Branch model
 
-Для Epic #7 переход действует после слияния PR #37. Сам #37 проходит
-независимое ревью и вливается в `main` по прежнему порядку. После него
-создай `epic/7` от актуального `main` при начале согласованной работы.
+| Branch | Purpose |
+|--------|---------|
+| `main` | Stable releases only. Updated strictly via PR from `dev` after Qwen review. |
+| `dev` | Integration branch. Features and fixes merge here via `--no-ff`. |
+| `feature/issue-N-short-desc` / `fix/issue-N-short-desc` | Task branch created from `dev`. |
 
-- Для микро-PR ответвляй рабочую ветку от актуальной ветки эпика и указывай
-  её базой PR. Перед слиянием должны пройти существующий набор тестов,
-  Ruff lint, Ruff format и mypy. Добавляй регрессионные тесты на изменённое
-  поведение, когда применимо. Порог покрытия для микро-PR не установлен.
-  Существенные риски исполнитель указывает в отчёте. Владелец решает, сливать
-  ли PR в ветку эпика. Ревью Qwen внутри эпика проводится только по его явному запросу.
-- Перед каждым слиянием в `main` обязательны независимое ревью Qwen совокупного
-  diff относительно `main`, успешные полные локальные проверки в Windows и
-  WSL (pytest, Ruff lint, Ruff format, mypy) и покрытие не менее 80% строк
-  исполняемого кода приложения. Исключи тестовый код из расчёта. Объедини
-  данные покрытия Windows и WSL для одного проверяемого SHA. В отчёте укажи
-  SHA, результаты каждой среды и итоговое покрытие. Для Epic #7 предусмотрен
-  один итоговый PR из `epic/7` после выполнения дочерних задач. После
-  независимого ревью Qwen и до решения о merge выполни автоматическую E2E
-  и ручную приёмку на итоговом SHA эпика. E2E выполняется на ветке эпика,
-  не на каждом микро-PR.
-- До первой поставки получи исходный замер покрытия. Если требуются новые
-  зависимости или постоянная конфигурация, согласуй их по обычному порядку.
+```text
+feature/* ──no-ff──┐
+fix/*     ──no-ff──┤──► dev ──PR (Qwen review)──► main
+feature/* ──no-ff──┘      (owner approves merge)
+```
 
-### Локальные команды и предкоммитные проверки
+- Clean up messy intermediate commits with `git reset --soft HEAD~N` + `git commit` (do **not** use `git rebase -i` in PowerShell).
+- Use `--force-with-lease` instead of `--force` whenever force-pushing.
 
-Перед проверками и коммитом прочитай [порядок локальных проверок](docs/agent-workflow.md#локальные-команды-и-предкоммитные-проверки).
+### Commit format & granularity
 
-## GitHub Issues и Pull Requests
+```text
+<emoji> <type>: <конкретное описание на русском>
+```
 
-Основной интерфейс — `gh`. Перед работой с Epic, Issue или PR прочитай
-[порядок работы с GitHub](docs/agent-workflow.md#github-issues-и-pull-requests).
+| Emoji | Type | When |
+|-------|------|------|
+| ✨ | `feat` | New functionality |
+| 🐛 | `fix` | Bug fix |
+| ♻️ | `refactor` | Refactoring without behavior change |
+| 📝 | `docs` | Documentation |
+| 🧪 | `test` | Tests |
+| 🔧 | `chore` | Dependencies, config, maintenance |
+| 👷 | `ci` | Check scripts, local CI |
+
+One commit = one logical change. Keep unrelated changes in separate commits:
+
+| What changes | Separate commit? |
+|--------------|------------------|
+| Config / dependencies (`pyproject.toml`, `uv.lock`) | Yes |
+| Production code (`*.py`) | Yes |
+| Tests (`tests/*.py`) | Yes |
+| Documentation (`README.md`, `AGENTS.md`, `docs/*.md`) | Yes |
+
+Combining code and tests is acceptable only for tiny single-file fixes that cannot be split meaningfully.
+
+## Working on a task (`feature → dev`, no PR)
+
+> **STOP before merge:** never run `git merge` into `dev` on your own.
+> Wait for an explicit owner command («влей», «мержи», «merge»).
+> Until then, stop after pushing the branch and presenting the checklist.
+
+1. Ensure a GitHub Issue exists (create one if missing):
+   ```powershell
+   gh issue create --title 'тип: описание' --body 'контекст и критерии готовности'
+   ```
+   Link dependencies with native GitHub links when known:
+   ```powershell
+   gh issue edit A --add-blocked-by B
+   gh issue edit A --add-blocking B
+   ```
+   For large multi-task initiatives, you may group issues under an Issue with label `epic` and GitHub Sub-issues, still branching tasks from `dev`.
+2. Branch from current `dev`:
+   ```powershell
+   git checkout dev
+   git checkout -b feature/issue-N-short-desc
+   ```
+3. Implement in atomic commits. **Before each commit**, format and lint changed Python files:
+   ```powershell
+   uv run ruff check --fix path/to/file.py
+   uv run ruff format path/to/file.py
+   ```
+   Verify `git diff --cached --name-only` and `git diff --cached --check`.
+4. Run the full Windows feature check suite **before** pushing:
+   ```powershell
+   uv run python checks/run.py
+   ```
+5. Push the branch:
+   ```powershell
+   git push -u origin feature/issue-N-short-desc
+   ```
+6. **Verification split:**
+   - **Agent checks programmatically:** CLI runs on synthetic data, unit/integration tests, report/log verification, Qt offscreen GUI tests (see [docs/local-gui-acceptance.md](docs/local-gui-acceptance.md)).
+   - **Owner checks manually (when relevant):** visual PySide6 GUI layout, UX flows, portable Windows EXE behavior.
+7. **STOP** and present: Issue link, branch name, commits, check results, any skipped tests or warnings, and whether manual verification is needed. Wait for «влей» / «мержи».
+8. Only after explicit owner confirmation:
+   ```powershell
+   git checkout dev
+   git merge --no-ff feature/issue-N-short-desc -m "<emoji> <type>: <описание> (#N)"
+   git push origin dev :feature/issue-N-short-desc
+   git branch -d feature/issue-N-short-desc
+   gh issue close N --comment "Выполнено: <краткое описание>."
+   ```
+
+### Handling a dependency discovered mid-task
+
+1. Switch to `dev` and implement the dependency on its own branch (`feature/issue-M-dep`).
+2. After owner approval, merge it into `dev` and delete its branch.
+3. Return to the paused branch and run `git rebase dev`, resolving conflicts if any, then continue.
+
+## Release (`dev → main`, PR + Qwen review)
+
+> Initiated **only by the owner**. Never merge into `main` independently.
+
+1. **Mandatory release gate (Windows):**
+   ```powershell
+   uv run python checks/run.py --release
+   ```
+   Requires Ruff lint/format, mypy, `checks/filesize.py` (no errors), and full `pytest` with coverage >= 80% (`--cov-fail-under=80`). Every skipped test must be explicitly justified.
+2. **Optional WSL check (release only):** run `bash scripts/check.sh` in WSL when requested by the owner or when POSIX/cross-platform code changed.
+3. Update [README.md](README.md) and [docs/architecture.md](docs/architecture.md) if behavior, structure, or limitations changed.
+4. Open a GitHub PR from `dev` to `main` in Russian with summary, exact HEAD SHA, check results, coverage percentage, skip reasons, and known limits:
+   ```powershell
+   gh pr create --base main --head dev --title 'release: краткое описание' --body '...'
+   ```
+5. **Independent Qwen review:** pass the PR / cumulative diff `main..dev` at the exact verified HEAD SHA to Qwen (read-only). Report review findings to the owner.
+6. Owner performs manual acceptance (GUI/EXE on synthetic fixtures if needed) and merges the PR on GitHub using **Create a merge commit** (do not squash, so `dev` rebases cleanly onto `origin/main` in step 7).
+7. After the owner confirms merge, align `dev` with `origin/main`:
+   ```powershell
+   git fetch origin
+   git checkout dev
+   git rebase origin/main
+   git push origin dev --force-with-lease
+   ```
+
+## Reference
+
+- [README.md](README.md) — user guide, installation, limitations
+- [docs/architecture.md](docs/architecture.md) — implemented architecture and open questions
+- [docs/roadmap.md](docs/roadmap.md) — priorities and stage dependencies
+- [docs/local-gui-acceptance.md](docs/local-gui-acceptance.md) — synthetic fixtures and Qt/PyInstaller diagnostics
+- [pyproject.toml](pyproject.toml) — dependencies, Ruff, mypy, and coverage configuration
