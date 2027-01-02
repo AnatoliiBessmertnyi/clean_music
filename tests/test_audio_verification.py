@@ -10,7 +10,35 @@ from mutagen import File
 from mutagen.id3 import TIT2, TXXX
 from mutagen.mp4 import MP4FreeForm
 
-from audio_verification import audio_signature
+from audio_verification import audio_signature, find_ffmpeg_tool
+
+
+def test_find_ffmpeg_tool_prefers_bundled_dir_when_frozen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle_dir = tmp_path / 'bundle'
+    bundled_ffmpeg = bundle_dir / 'ffmpeg'
+    path_dir = tmp_path / 'path_bin'
+    bundled_ffmpeg.mkdir(parents=True)
+    path_dir.mkdir(parents=True)
+    bundled_exe = bundled_ffmpeg / 'ffprobe.exe'
+    path_exe = path_dir / 'ffprobe.exe'
+    bundled_exe.write_bytes(b'bundled')
+    path_exe.write_bytes(b'path')
+    monkeypatch.setattr('audio_verification.sys.frozen', True, raising=False)
+    monkeypatch.setattr(
+        'audio_verification.sys.executable', str(bundle_dir / 'app.exe')
+    )
+    monkeypatch.setattr('audio_verification.os.get_exec_path', lambda: [str(path_dir)])
+    monkeypatch.setattr(
+        'audio_verification.shutil.which',
+        lambda candidate: (
+            candidate + '.exe' if Path(candidate + '.exe').is_file() else None
+        ),
+    )
+    assert find_ffmpeg_tool('ffprobe') == str(bundled_exe)
+    bundled_exe.unlink()
+    assert find_ffmpeg_tool('ffprobe') == str(path_exe)
 
 
 @pytest.mark.parametrize(
