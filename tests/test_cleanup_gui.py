@@ -788,4 +788,6 @@ def test_real_run(
     finally:
         resume.set()
         timer.stop()
+        timer.deleteLater()
         window.close()
+        window.deleteLater()
