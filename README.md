@@ -395,6 +395,13 @@ uv run --locked python -m mypy .
 Согласованные архитектурные принципы и открытые технические вопросы находятся
 в [docs/architecture.md](docs/architecture.md).
 
-GitHub Actions не используется. Единый локальный запуск проверок в WSL запланирован
-в [Issue #3](https://github.com/AnatoliiBessmertnyi/clean_music/issues/3), но пока
-не реализован; сейчас проверки выполняются отдельными командами выше.
+GitHub Actions не используется. Для единого локального запуска проверок в WSL
+используйте сценарий `scripts/check.sh` (поддерживает запуск из любого каталога
+и пути с пробелами, не изменяет исходники и настройки):
+
+```bash
+source "$HOME/.cache/clean_music/.venv/bin/activate"
+bash scripts/check.sh
+```
+
+Предкоммитный порядок и правила работы описаны в [AGENTS.md](AGENTS.md).
