@@ -12,6 +12,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=7.4.0",
+    "pytest-cov>=6.0.0",
     "pytest-mock>=3.12.0",
     "ruff>=0.1.0",
     "mypy>=1.8.0",
@@ -40,6 +41,7 @@ unfixable = ["T20"]
 "interactor.py" = ["T201"]
 "context.py" = ["T201"]
 "tag_repository.py" = ["T201"]
+"checks/*.py" = ["T201"]
 
 [tool.ruff.lint.flake8-quotes]
 inline-quotes = "single"
@@ -58,3 +60,26 @@ python_version = "3.13"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
+exclude = [
+    '(^|[\\/])(logs|build|dist|\.venv)([\\/]|$)',
+]
+
+[tool.coverage.run]
+source = ["."]
+omit = [
+    "tests/*",
+    "checks/*",
+    "scripts/*",
+    ".venv/*",
+    "shibokensupport/*",
+    "signature_bootstrap.py",
+    "pyscript",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == '__main__':",
+    'if __name__ == "__main__":',
+    "if TYPE_CHECKING:",
+]
