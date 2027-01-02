@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -122,10 +123,12 @@ def check_conflict_markers(lines: list[str], rel: str) -> list[Issue]:
 
 def collect_files(root: Path) -> list[Path]:
     result: list[Path] = []
-    for path in root.rglob('*'):
-        if path.is_file() and path.suffix in EXT_LIMITS:
-            parts = set(path.relative_to(root).parts)
-            if not parts & SKIP_DIRS:
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _err: None):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        base = Path(dirpath)
+        for filename in filenames:
+            path = base / filename
+            if path.suffix in EXT_LIMITS:
                 result.append(path)
     return sorted(result)
 
