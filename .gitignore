@@ -23,6 +23,7 @@ env/
 
 # Testing
 .pytest_cache/
+.pytest_cache_gui_win/
 .coverage
 htmlcov/
 .mypy_cache/
