@@ -188,7 +188,7 @@ Combining code and tests is acceptable only for tiny single-file fixes that cann
    gh pr create --base main --head dev --title 'release: краткое описание' --body '...'
    ```
 5. **Independent Qwen review:** pass the PR / cumulative diff `main..dev` at the exact verified HEAD SHA to Qwen (read-only). Report review findings to the owner.
-6. Owner performs manual acceptance (GUI/EXE on synthetic fixtures if needed) and merges the PR on GitHub.
+6. Owner performs manual acceptance (GUI/EXE on synthetic fixtures if needed) and merges the PR on GitHub using **Create a merge commit** (do not squash, so `dev` rebases cleanly onto `origin/main` in step 7).
 7. After the owner confirms merge, align `dev` with `origin/main`:
    ```powershell
    git fetch origin
