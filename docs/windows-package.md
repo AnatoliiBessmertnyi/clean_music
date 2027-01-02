@@ -28,6 +28,10 @@ uv run --isolated --locked --no-dev --python 3.14 --with pyinstaller==6.22.3 pyt
 
 Скрипт использует Python 3.14 x64, зависимости из `uv.lock` и PyInstaller
 в изолированном окружении uv. Параметр `--python` позволяет указать точную
-версию или путь к совместимому интерпретатору x64. ZIP сохраняется в
+версию или путь к совместимому интерпретатору x64. При необходимости включить
+комплектные `ffmpeg.exe` и `ffprobe.exe` в `clean_music\ffmpeg\` (без коммита
+бинарников в Git), передайте `--ffmpeg-dir <каталог>` — скрипт также запишет
+`clean_music\ffmpeg\SHA256SUMS.txt`. Клиент сначала ищет инструменты в
+`clean_music\ffmpeg\`, затем в `PATH`. ZIP сохраняется в
 `dist\windows-package`. Имя архива и `REVISION.txt` содержат SHA исходников,
 а скрипт выводит путь к ZIP.

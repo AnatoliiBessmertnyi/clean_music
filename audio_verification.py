@@ -64,9 +64,25 @@ _CODECS = {
 }
 
 
+def _bundled_ffmpeg_dirs() -> list[Path]:
+    """Каталоги комплектных FFmpeg/ffprobe в портативной сборке."""
+    if not getattr(sys, 'frozen', False):
+        return []
+    dirs: list[Path] = [Path(sys.executable).resolve().parent / 'ffmpeg']
+    meipass = getattr(sys, '_MEIPASS', None)
+    if isinstance(meipass, str) and meipass:
+        dirs.append(Path(meipass) / 'ffmpeg')
+    return dirs
+
+
 def find_ffmpeg_tool(name: str) -> str | None:
-    for directory in os.get_exec_path():
-        candidate = Path(directory)
+    for directory in _bundled_ffmpeg_dirs():
+        if directory.is_absolute():
+            command = shutil.which(str(directory / name))
+            if command is not None:
+                return command
+    for directory_str in os.get_exec_path():
+        candidate = Path(directory_str)
         if candidate.is_absolute():
             command = shutil.which(str(candidate / name))
             if command is not None:
