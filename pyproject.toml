@@ -60,6 +60,9 @@ python_version = "3.13"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
+exclude = [
+    '(^|[\\/])(logs|build|dist|\.venv)([\\/]|$)',
+]
 
 [tool.coverage.run]
 source = ["."]
@@ -68,6 +71,9 @@ omit = [
     "checks/*",
     "scripts/*",
     ".venv/*",
+    "shibokensupport/*",
+    "signature_bootstrap.py",
+    "pyscript",
 ]
 
 [tool.coverage.report]
